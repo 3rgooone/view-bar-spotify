@@ -9,12 +9,13 @@ const WM_KEEP: u32 = WM_APP + 3;
 const WM_PICK: u32 = WM_APP + 4;
 const FRAME: usize = 1;
 const SLOW: usize = 2;
+const RIDE: usize = 3; // olha onde a barra esta: ela desce e sobe com uma animacao curta
 
 pub struct Icons { pub prev: ID2D1PathGeometry, pub next: ID2D1PathGeometry, pub play: ID2D1PathGeometry, pub pause: ID2D1PathGeometry, pub arrow: ID2D1PathGeometry, pub note: ID2D1PathGeometry, pub logo: [ID2D1PathGeometry; 3], pub shuffle: Option<Text>, pub repeat: Option<Text>, pub once: Option<Text> }
 
 pub struct App {
     pub gfx: Gfx, pub m: Arc<Snap>, pub theme: Theme, pub accent: Rgb, pub glass: bool, pub font: String, pub icons: Icons, pub ring: Option<ID2D1Bitmap>,
-    pub started: Instant, pub hidden: bool, main: HWND, wheel: i32,
+    pub started: Instant, pub hidden: bool, main: HWND, wheel: i32, riding: bool,
     // janelas emprestadas para fora durante o uso delas
     card: RefCell<Card>, menu: RefCell<Menu>, menu_on: bool, back: Back,
 }
@@ -53,7 +54,7 @@ impl App {
             logo: [p("M4.2,7.2 Q10.5,5.2 16,8.2")?, p("M4.9,10.6 Q10.2,9 14.9,11.5")?, p("M5.5,13.8 Q10,12.5 13.8,14.6")?],
             shuffle: sign("\u{E8B1}"), repeat: sign("\u{E8EE}"), once: sign("\u{E8ED}"),
         };
-        let mut a = App { gfx: g, m: Default::default(), theme: Theme::default(), accent: Rgb(0, 0, 0), glass: false, font: String::new(), icons, ring: None, started: Instant::now(), hidden: false, main, wheel: 0, card: Card::new(card).into(), menu: Menu::new(menu, sub).into(), menu_on: false, back: Back::default() };
+        let mut a = App { gfx: g, m: Default::default(), theme: Theme::default(), accent: Rgb(0, 0, 0), glass: false, font: String::new(), icons, ring: None, started: Instant::now(), hidden: false, main, wheel: 0, riding: false, card: Card::new(card).into(), menu: Menu::new(menu, sub).into(), menu_on: false, back: Back::default() };
         a.look();
         Ok(a)
     }
@@ -128,6 +129,15 @@ fn frame(a: &mut App, all: &mut [Widget]) {
     }
     drop(c);
     unsafe { if next == u32::MAX { let _ = KillTimer(Some(a.main), FRAME); } else { SetTimer(Some(a.main), FRAME, next.max(10), None); } }
+    // so com um widget aparecendo; ja marcado, fica como esta: marcar de novo recomeca a espera
+    let shown = all.iter().any(|w| w.shown);
+    if std::mem::replace(&mut a.riding, shown) != shown { unsafe { if shown { SetTimer(Some(a.main), RIDE, 40, None); } else { let _ = KillTimer(Some(a.main), RIDE); } } }
+}
+
+/// Leva cada widget com a barra dele. Devagar com ela parada; no ritmo mais rapido de um timer enquanto ela anda.
+fn ride(a: &mut App, all: &mut [Widget]) {
+    let moving = all.iter_mut().fold(false, |m, w| w.ride(a) || m);
+    unsafe { SetTimer(Some(a.main), RIDE, if moving { 10 } else { 40 }, None); }
 }
 
 fn make_bars(a: &mut App, all: &mut Vec<Widget>) {
@@ -187,6 +197,7 @@ fn handle(a: &mut App, all: &mut Vec<Widget>, h: HWND, msg: u32, wp: WPARAM, lp:
                 if !all.iter().any(|w| w.shown) { return ok }
                 relook(a, all);
             }
+            WM_TIMER if wp.0 == RIDE => { ride(a, all); return ok }
             WM_TIMER => {}
             WM_HOTKEY => match wp.0 {
                 1 => { a.hidden = !a.hidden; for w in all.iter_mut() { w.place(a) } }
