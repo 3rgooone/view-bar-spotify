@@ -250,6 +250,9 @@ fn handle(a: &mut App, all: &mut Vec<Widget>, h: HWND, msg: u32, wp: WPARAM, lp:
         let mut m = a.menu.borrow_mut();
         match msg {
             WM_MOUSEMOVE => { m.mouse_move(a, sub, y, screen(h)); None }
+            // o submenu nao pode virar a janela ativa: o menu fecharia (WM_ACTIVATE abaixo) antes de o clique chegar.
+            // WS_EX_NOACTIVATE nao basta quando a janela ativa, o proprio menu, e do mesmo programa
+            WM_MOUSEACTIVATE if sub => return Some(LRESULT(MA_NOACTIVATE as isize)),
             WM_LBUTTONDOWN => { m.mouse_down(); None }
             WM_LBUTTONUP => m.click(sub, y),
             WM_KEYDOWN => m.key(a, wp.0 as u32, screen(h)),
