@@ -232,9 +232,9 @@ impl Widget {
                 self.pill = Anim::at(if self.expanded { self.wide } else { small });
             }
             if !self.dragging {
-                let max = (bar.rect.right - self.w).max(bar.rect.left);
-                self.x = (self.group.unwrap_or(bar.tray) - self.offset.unwrap_or((6.0 * s) as i32) - self.w).clamp(bar.rect.left, max);
-                self.y = bar.rect.top;
+                let raw_x = self.group.unwrap_or(bar.tray) - self.offset.unwrap_or((6.0 * s) as i32) - self.w;
+                let (x, y) = resolve_bar_pos(bar.rect, bar.monitor, bar.top, self.w, self.h, (self.wide * s) as i32, (8.0 * s) as i32, self.offset.is_some(), raw_x);
+                (self.x, self.y) = (x, y);
             }
         }
         if self.surface.as_ref().is_none_or(|f| (f.w, f.h) != (self.w, self.h)) { self.surface = Surface::new(self.w, self.h).ok() }
@@ -448,6 +448,44 @@ impl Widget {
     pub fn set_offset(&mut self, v: Option<i32>) { self.offset = v; settings::set_offset(self.index, v) }
 }
 
+/// Universal placement for the taskbar music widget across full-width, floating, top, bottom,
+/// left/right-aligned, default, and horizontally dragged positions.
+fn resolve_bar_pos(bar: RECT, monitor: RECT, top: bool, w: i32, h: i32, pill_w: i32, gap: i32, has_offset: bool, raw_x: i32) -> (i32, i32) {
+    let bar_w = bar.right - bar.left;
+    let mon_w = monitor.right - monitor.left;
+    let floating = mon_w > 0 && bar_w < mon_w * 4 / 5;
+    if floating {
+        // Stay cleanly outside a floating dock even after dragging horizontally.
+        let min_x = monitor.left - (w - pill_w).max(0);
+        let max_x = (monitor.right - w).max(min_x);
+        let x = if has_offset { raw_x } else { bar.right - w }.clamp(min_x, max_x);
+        let y = if top { bar.bottom + gap } else { bar.top - h - gap };
+        (x, y)
+    } else {
+        let max_x = (bar.right - w).max(bar.left);
+        (raw_x.clamp(bar.left, max_x), bar.top)
+    }
+}
+
+#[test]
+fn resolve_bar_pos_handles_all_layouts() {
+    let mon = RECT { left: 0, top: 0, right: 2560, bottom: 1080 };
+    let dock_bottom = RECT { left: 950, top: 1024, right: 1610, bottom: 1072 };
+    let dock_top = RECT { left: 950, top: 8, right: 1610, bottom: 56 };
+    let full_bottom = RECT { left: 0, top: 1032, right: 2560, bottom: 1080 };
+    // Floating bottom dock: stays ABOVE the dock whether default or dragged.
+    let (_, y_def) = resolve_bar_pos(dock_bottom, mon, false, 220, 48, 120, 8, false, 1000);
+    let (x_drag, y_drag) = resolve_bar_pos(dock_bottom, mon, false, 220, 48, 120, 8, true, 1200);
+    assert_eq!(y_def, 1024 - 48 - 8);
+    assert_eq!((x_drag, y_drag), (1200, 1024 - 48 - 8));
+    // Floating top dock: stays BELOW the dock even when dragged.
+    let (_, y_top) = resolve_bar_pos(dock_top, mon, true, 220, 48, 120, 8, true, 1100);
+    assert_eq!(y_top, 56 + 8);
+    // Full-width taskbar: stays INSIDE the bar.
+    let (_, y_full) = resolve_bar_pos(full_bottom, mon, false, 220, 48, 120, 8, true, 2000);
+    assert_eq!(y_full, 1032);
+}
+
 /// Os textos cortados deslizam ate o fim e voltam, a 30 px por segundo.
 fn slide(t: f64, extra: f64) -> f64 {
     let (go, wait) = ((extra / 30.0).max(0.6), 0.9);
@@ -460,11 +498,30 @@ pub fn press(hit: Hit) {
 }
 
 /// Cartao com a capa grande, acima da pilula (ou abaixo, com a barra no topo).
-pub struct Card { pub hwnd: HWND, pub owner: Option<usize>, surface: Option<Surface>, pos: (i32, i32), scale: f64, a: Anim, pub hover: bool, pub hot: Hit, cover: Option<ID2D1Bitmap>, track: u32, texts: [Option<Text>; 3], down: Hit }
-const CARD: (f64, f64) = (280.0, 150.0);
+pub struct Card { pub hwnd: HWND, pub owner: Option<usize>, surface: Option<Surface>, pos: (i32, i32), scale: f64, a: Anim, pub hover: bool, pub hot: Hit, cover: Option<ID2D1Bitmap>, track: u32, texts: [Option<Text>; 3], lines: Vec<(i64, String)>, down: Hit }
+const CARD: (f64, f64) = (340.0, 174.0);
+
+fn blend_rgb(a: crate::theme::Rgb, b: crate::theme::Rgb, t: f64) -> crate::theme::Rgb {
+    let m = |x: u8, y: u8| (x as f64 + (y as f64 - x as f64) * t).clamp(0.0, 255.0) as u8;
+    crate::theme::Rgb(m(a.0, b.0), m(a.1, b.1), m(a.2, b.2))
+}
+
+fn strip_word_tags(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut skip = false;
+    for c in s.chars() {
+        match c {
+            '<' => skip = true,
+            '>' => skip = false,
+            _ if !skip => out.push(c),
+            _ => {}
+        }
+    }
+    out.trim().to_string()
+}
 
 impl Card {
-    pub fn new(hwnd: HWND) -> Card { Card { hwnd, owner: None, surface: None, pos: (0, 0), scale: 1.0, a: Anim::at(0.0), hover: false, hot: Hit::None, cover: None, track: u32::MAX, texts: [None, None, None], down: Hit::None } }
+    pub fn new(hwnd: HWND) -> Card { Card { hwnd, owner: None, surface: None, pos: (0, 0), scale: 1.0, a: Anim::at(0.0), hover: false, hot: Hit::None, cover: None, track: u32::MAX, texts: [None, None, None], lines: vec![], down: Hit::None } }
 
     /// Lugar do cartao, acompanhando a pilula; na primeira vez, ele aparece aos poucos.
     pub fn place(&mut self, w: usize, (pill, s, top): (RECT, f64, bool)) {
@@ -491,39 +548,62 @@ impl Card {
         let (m, th, g) = (&app.m, &app.theme, &app.gfx);
         if self.track != m.track {
             self.track = m.track;
-            self.cover = m.cover.as_ref().and_then(|c| g.bitmap(&c.small((96.0 * self.scale).round() as usize)));
-            self.texts = [g.text(&m.title, &app.font, 13.0, true, Some(17.0), 150.0, 2.0), g.text(&m.artist, &app.font, 11.5, false, None, 150.0, 1.0), g.text(&m.album, &app.font, 11.0, false, None, 150.0, 1.0)];
+            self.cover = m.cover.as_ref().and_then(|c| g.bitmap(&c.small((104.0 * self.scale).round() as usize)));
+            self.texts = [g.text(&m.title, &app.font, 14.0, true, Some(18.0), 204.0, 2.0), g.text(&m.artist, &app.font, 12.0, false, None, 204.0, 1.0), g.text(&m.album, &app.font, 11.0, false, None, 204.0, 1.0)];
+            let key = format!("{}\t{}\t{}", crate::scene::primary_artist(&m.artist), m.title, m.album);
+            self.lines = crate::cache::get("ttml", &key)
+                .and_then(|raw| crate::ttml::voices(&raw).ok())
+                .map(|v| v.rows.into_iter().filter(|(_, s)| !s.trim().is_empty()).map(|(ts, s)| (ts, strip_word_tags(&s))).collect())
+                .unwrap_or_default();
         }
         let (now, end) = (media::clock((m.end as f64 * m.part()) as i64), media::clock(m.end));
         let (now, end) = (g.text(&now, &app.font, 10.5, false, None, 80.0, 1.0), g.text(&end, &app.font, 10.5, false, None, 80.0, 1.0));
+        let bg = blend_rgb(th.bg, app.accent, 0.14);
+        let edge = blend_rgb(th.line, app.accent, 0.36);
         let _ = g.paint(surface, self.scale, |g| {
-            let (all, r) = (rc(0.0, 0.0, CARD.0, CARD.1), if th.square { 0.0 } else { 10.0 });
-            g.rect(all, r, th.bg, 1.0);
-            g.border(all, r, th.line, 1.0);
-            let big = rc(11.0, 11.0, 96.0, 96.0);
-            let br = if th.square { 0.0 } else { 6.0 };
-            match &self.cover { Some(b) => g.picture(b, big, br, 1.0), None => { g.rect(big, br, th.hover, 1.0); app.logo(g, 59.0, 59.0, 40.0, 0.6) } }
-            let mut y = 11.0;
-            g.write(&self.texts[0], 119.0, y, th.text, 1.0, false);
-            y += self.texts[0].as_ref().map_or(17.0, |t| t.rows().min(2.0) * 17.0) + 3.0;
-            g.write(&self.texts[1], 119.0, y, th.text, 0.85, false);
+            let (all, r) = (rc(0.0, 0.0, CARD.0, CARD.1), if th.square { 0.0 } else { 12.0 });
+            g.rect(all, r, bg, 1.0);
+            g.border(all, r, edge, 1.0);
+            let big = rc(12.0, 12.0, 104.0, 104.0);
+            let br = if th.square { 0.0 } else { 8.0 };
+            match &self.cover { Some(b) => g.picture(b, big, br, 1.0), None => { g.rect(big, br, th.hover, 1.0); app.logo(g, 64.0, 64.0, 42.0, 0.6) } }
+            let mut y = 12.0;
+            g.write(&self.texts[0], 126.0, y, th.text, 1.0, false);
+            y += self.texts[0].as_ref().map_or(18.0, |t| t.rows().min(2.0) * 18.0) + 3.0;
+            g.write(&self.texts[1], 126.0, y, th.text, 0.88, false);
             y += self.texts[1].as_ref().map_or(0.0, |t| t.height()) + 2.0;
-            g.write(&self.texts[2], 119.0, y, th.dim, 1.0, false);
-            if let (Some(n), Some(e)) = (&now, &end) {
-                let ty = 107.0 - n.height();
-                g.write(&now, 119.0, ty, app.accent, 1.0, false);
-                g.write(&end, 269.0 - e.width, ty, th.dim, 1.0, false);
+            g.write(&self.texts[2], 126.0, y, th.dim, 1.0, false);
+            y += self.texts[2].as_ref().map_or(0.0, |t| t.height()) + 5.0;
+            if m.spotify() && settings::text("lyrics").as_deref() != Some("nao") && !self.lines.is_empty() && y <= 96.0 {
+                let pos = (m.end as f64 * m.part()) as i64;
+                let idx = self.lines.partition_point(|l| l.0 <= pos).saturating_sub(1);
+                if let Some((line_start, line)) = self.lines.get(idx) && !line.is_empty() {
+                    let full_t = g.text(line, &app.font, 12.0, true, Some(16.0), 1000.0, 1.0);
+                    let width = full_t.as_ref().map_or(0.0, |t| t.width);
+                    let max_w = 202.0;
+                    let ly = y.max(76.0).min(96.0);
+                    let elapsed = ((pos - *line_start).max(0) as f64 / 1e7).max(0.0);
+                    let shift = if width > max_w { slide(elapsed, width - max_w) } else { 0.0 };
+                    g.clip(rc(126.0, ly - 1.0, max_w, 20.0), || {
+                        g.write(&full_t, 126.0 - shift, ly, app.accent, 0.96, false);
+                    });
+                }
             }
-            for (i, hit) in BUTTONS.into_iter().enumerate() { app.button(g, hit, self.hot == hit, 11.0 + 51.6 * (i as f64 + 0.5), 128.0, 1.0) }
+            if let (Some(n), Some(e)) = (&now, &end) {
+                let ty = 122.0 - n.height() * 0.5;
+                g.write(&now, 126.0, ty, app.accent, 1.0, false);
+                g.write(&end, 328.0 - e.width, ty, th.dim, 1.0, false);
+            }
+            for (i, hit) in BUTTONS.into_iter().enumerate() { app.button(g, hit, self.hot == hit, 12.0 + 63.2 * (i as f64 + 0.5), 149.0, 1.0) }
         });
         surface.show(self.hwnd, self.pos.0, self.pos.1, self.a.now());
         unsafe { if !IsWindowVisible(self.hwnd).as_bool() { let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE); let _ = SetWindowPos(self.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); } }
     }
 
     pub fn hit(&self, x: i32, y: i32) -> Hit {
-        let (x, y) = (x as f64 / self.scale - 11.0, y as f64 / self.scale);
-        if !(114.0..142.0).contains(&y) || !(0.0..258.0).contains(&x) || (x % 51.6 - 25.8).abs() > 13.0 { return Hit::None }
-        BUTTONS[(x / 51.6) as usize]
+        let (x, y) = (x as f64 / self.scale - 12.0, y as f64 / self.scale);
+        if !(134.0..164.0).contains(&y) || !(0.0..316.0).contains(&x) || (x % 63.2 - 31.6).abs() > 16.0 { return Hit::None }
+        BUTTONS[(x / 63.2) as usize]
     }
     pub fn mouse_down(&mut self, x: i32, y: i32) { self.down = self.hit(x, y) }
     pub fn mouse_up(&mut self, x: i32, y: i32) { if self.down == self.hit(x, y) { press(self.down) } self.down = Hit::None }
@@ -532,7 +612,7 @@ const BUTTONS: [Hit; 5] = [Hit::Shuffle, Hit::Prev, Hit::Play, Hit::Next, Hit::R
 
 /// Menu do botao direito, nas cores da barra.
 #[derive(Clone, Copy, PartialEq)]
-pub enum Act { Bar, Glass, Color, Preview, Compact, Others, Keys, Hide(u64), On(settings::Where), Motion(Motion), Scenery(Scenery), Title(TitleFx), Clip(bool), Custom, Reset, Quit, Credits }
+pub enum Act { Bar, Glass, Color, Preview, Compact, Others, Keys, Hide(u64), On(settings::Where), Motion(Motion), Scenery(Scenery), Title(TitleFx), Clip(bool), Lyrics, ArtMotion, Tunnel, Reset3d, Custom, Reset, Quit, Credits }
 
 pub struct Row { text: String, act: Option<Act>, sub: Vec<(String, Act, bool)>, on: bool, line: bool, dim: bool, off: bool }
 
@@ -567,9 +647,13 @@ fn rows() -> Vec<Row> {
         Row { off, ..group("Background", "Papel de parede", SCENERIES.iter().map(|(e, p, v)| (*e, *p, Act::Scenery(*v), *v == back)).collect()) },
         Row { off, ..group("Title effect", "Efeito do título", TITLES.iter().map(|(e, p, v)| (*e, *p, Act::Title(*v), *v == fx)).collect()) },
         Row { off, ..group("Music video", "Clipe da música", vec![("Show", "Mostrar", Act::Clip(true), clip), ("Off", "Desligado", Act::Clip(false), !clip)]) },
+        Row { off, ..row("Lyrics", "Letras", Act::Lyrics, s::text("lyrics").as_deref() != Some("nao")) },
+        Row { off, ..row("Motion artwork", "Capa animada", Act::ArtMotion, s::text("art_motion").as_deref() != Some("nao")) },
+        Row { off, ..row("Music tunnel", "Túnel musical", Act::Tunnel, s::text("music_tunnel").as_deref() != Some("nao")) },
         row("Customize…", "Personalizar…", Act::Custom, false),
         line(),
         row("Reset position", "Voltar à posição padrão", Act::Reset, false),
+        Row { off, ..row("Reset 3D position", "Resetar posição 3D", Act::Reset3d, false) },
         row("Close widget", "Fechar o widget", Act::Quit, false),
         line(),
         Row { dim: true, ..row("View Bar Spotify · by jefimdev", "View Bar Spotify · por jefimdev", Act::Credits, false) },

@@ -19,16 +19,26 @@ pub struct Snap {
     pub id: Option<String>,
     pub playing: bool,
     pub last_play: Option<Instant>,
-    pub title: String, pub artist: String, pub album: String,
+    pub title: String, pub artist: String, pub album: String, pub album_artist: String,
     pub cover: Option<Arc<cover::Pic>>,
     pub color: Option<Rgb>,
     pub track: u32, // muda com a musica ou a capa
     position: i64, pub end: i64, at: i64, rate: f64,
     pub shuffle: bool, pub repeat: Repeat,
-    pub can_shuffle: bool, pub can_repeat: bool, pub can_prev: bool, pub can_next: bool, can_seek: bool,
+    pub can_shuffle: bool, pub can_repeat: bool, pub can_prev: bool, pub can_next: bool, pub(crate) can_seek: bool,
 }
 
 impl Snap {
+    #[cfg(test)]
+    pub(crate) fn visual_fixture(ticks: i64) -> Self {
+        Self { id: Some("Test".into()), title: "Test".into(), artist: "Test".into(), end: 100_000_000, can_seek: true, position: ticks, ..Default::default() }
+    }
+
+    // Album credits are often different from the current track's featured artists.
+    pub(crate) fn album_by(&self) -> &str {
+        if self.album_artist.trim().is_empty() { self.artist.trim() } else { self.album_artist.trim() }
+    }
+
     pub fn spotify(&self) -> bool { self.id.as_deref().is_none_or(is_spotify) }
 
     /// 0 a 1: quanto da musica ja tocou agora; 0 quando nao ha duracao (ao vivo).
@@ -193,7 +203,7 @@ impl Reader {
         if id.is_some() && id != self.owner {
             self.owner = id.clone();
             self.name.clear();
-            (n.title, n.artist, n.album, n.cover, n.color) = Default::default();
+            (n.title, n.artist, n.album, n.album_artist, n.cover, n.color) = Default::default();
             track = true;
         }
         (self.id, n.id) = (id.clone(), id);
@@ -227,7 +237,8 @@ impl Reader {
         self.name = name;
         let pic = read_cover(&p, self.size).ok().map(Arc::new);
         let n = &mut self.snap;
-        (n.title, n.artist, n.album) = (title, artist, p.AlbumTitle()?.to_string_lossy());
+        (n.title, n.artist, n.album, n.album_artist) = (title, artist, p.AlbumTitle()?.to_string_lossy(),
+            p.AlbumArtist().map(|value|value.to_string_lossy()).unwrap_or_default());
         n.color = pic.as_ref().and_then(|p| p.vivid());
         n.cover = pic;
         Ok(true)

@@ -20,7 +20,7 @@ enum Kind {
     Auto, Dots,
 }
 #[derive(Clone, Copy)]
-enum Run { Places, Pick, Restore }
+enum Run { Places, Pick, Restore, ClearCache }
 struct Item { kind: Kind, name: &'static str, y: f64, h: f64 }
 
 struct Win {
@@ -97,6 +97,9 @@ fn items() -> Vec<Item> {
         i(Note, "With the 3D backdrop on, changes show on the desktop right away. Minimize other windows to watch them.", "Com o fundo 3D ligado, as mudanças aparecem na hora na área de trabalho. Minimize as outras janelas para acompanhar."),
         i(Head, "General", "Geral"),
         i(Choice("fundo", l(&[("Off", "Desligado", "desligado"), ("Calm", "Calmo", "calmo"), ("Strong", "Forte", "forte"), ("Still", "Parado", "parado")])), "3D backdrop", "Fundo 3D"),
+        i(Switch("lyrics"), "Lyrics", "Letras"),
+        i(Switch("art_motion"), "Motion artwork", "Capa animada"),
+        i(Switch("music_tunnel"), "Music tunnel", "Túnel musical"),
         i(Auto, "Color", "Cor"),
         i(Dots, "", ""),
         i(Write("fundo_cor", 7), "Color code", "Código da cor"),
@@ -134,6 +137,7 @@ fn items() -> Vec<Item> {
         i(Choice("relogio", l(&[("Bottom right", "Inferior direito", "inferiordireito"), ("Bottom left", "Inferior esquerdo", "inferioresquerdo"), ("Top right", "Superior direito", "superiordireito"), ("Top left", "Superior esquerdo", "superioresquerdo"), ("Hidden", "Oculto", "oculto")])), "Corner", "Canto"),
         i(Num("relogio_tamanho", 100, 50, 200), "Size", "Tamanho"),
         i(Head, "", ""),
+        i(Push(Run::ClearCache), "Clear cache", "Limpar cache"),
         i(Push(Run::Restore), "Restore defaults", "Restaurar o padrão"),
         i(Note, "Keeps your background, your picture and whether videos show.", "Mantém o papel de parede, a sua imagem e a escolha de mostrar clipes."),
     ]
@@ -195,6 +199,7 @@ impl Win {
             Kind::Auto => { let on = self.text("fundo_cor").is_empty(); self.later("fundo_cor", on.then(|| COLORS[0].into())) }
             Kind::Choice(key, list) => { let n = self.index(key, list); self.drop = if self.drop.is_some() { None } else { Some((i, n)) } }
             Kind::Push(Run::Places) => self.clear(&["fundo_lugar", "nome_x", "nome_y"]),
+            Kind::Push(Run::ClearCache) => crate::cache::clear(),
             Kind::Push(Run::Restore) => self.clear(&KEYS),
             Kind::Push(Run::Pick) => app::pick(),
             _ => {}

@@ -5,59 +5,110 @@ use windows::{Data::Json::JsonObject, Foundation::Uri, Web::Http::HttpClient, Wi
 
 // ---------- achar ----------
 
+#[derive(Debug)]
+pub(crate) enum MotionEvent { Url(String), SourceUnavailable }
+
 type Found = (String, Option<String>);
-pub struct Videos { known: HashMap<String, String>, busy: bool, again: Option<Instant>, link: (Sender<Found>, Receiver<Found>) }
+pub struct Videos { known: HashMap<String, String>, busy: bool, current: String, again: Option<Instant>, link: (Sender<Found>, Receiver<Found>) }
 
 impl Videos {
-    pub fn new() -> Videos { Videos { known: HashMap::new(), busy: false, again: None, link: channel() } }
+    pub fn new() -> Videos { Videos { known: HashMap::new(), busy: false, current: String::new(), again: None, link: channel() } }
+
+    pub fn pending(&self, m: &Snap) -> bool {
+        self.busy && !self.known.contains_key(&format!("{}\t{}", m.title, m.artist))
+    }
 
     /// Endereco da previa, ou None: ainda nao se sabe ou nao tem.
     pub fn get(&mut self, m: &Snap) -> Option<String> {
         while let Ok((key, url)) = self.link.1.try_recv() {
-            self.busy = false;
-            match url { Some(u) => { self.known.insert(key, u); } None => self.again = Some(Instant::now() + Duration::from_secs(30)) } // sem internet, por exemplo
+            if key == self.current { self.busy = false; }
+            match url { Some(u) => { self.known.insert(key, u); } None if key == self.current => self.again = Some(Instant::now() + Duration::from_secs(8)), None => {} } // sem internet, por exemplo
         }
         let key = format!("{}\t{}", m.title, m.artist);
+        if self.current != key {
+            self.current = key.clone();
+            self.busy = false;
+            self.again = None;
+        }
         if let Some(u) = self.known.get(&key) { return (!u.is_empty()).then(|| u.clone()) }
+        if let Some(cached) = crate::cache::get("clip", &key) {
+            self.known.insert(key, cached.clone());
+            return Some(cached);
+        }
         if !self.busy && self.again.is_none_or(|a| a <= Instant::now()) && !m.title.is_empty() {
             let (tx, title, artist) = (self.link.0.clone(), m.title.clone(), m.artist.clone());
             self.busy = std::thread::Builder::new().spawn(move || {
                 unsafe { let _ = CoInitializeEx(None, COINIT_MULTITHREADED); }
-                let _ = tx.send((key, apple(&title, &artist).ok()));
+                let found = apple(&title, &artist).ok();
+                if let Some(url) = &found && !url.is_empty() {
+                    crate::cache::set("clip", &key, url);
+                }
+                let _ = tx.send((key, found));
             }).is_ok();
         }
         None
     }
 }
 
-/// Endereco da previa do clipe na Apple, ou vazio. So aceita o mesmo titulo e o mesmo artista: nada de ao vivo, remix ou outra musica.
+/// Estimated horizontal resolution encoded in an Apple video URL (e.g. `1920w`, `640x384`).
+fn video_width(url: &str) -> i32 {
+    url.split('.').filter_map(|p| p.split(['w', 'x']).next()?.parse::<i32>().ok()).find(|n| (100..10000).contains(n)).unwrap_or(0)
+}
+
+#[test]
+fn video_quality_ranking() {
+    assert!(video_width("https://x.apple.com/a.1920w.h264lc.U.p.m4v") > video_width("https://x.apple.com/b.1280x720.h264lc.U.p.m4v"));
+    assert!(video_width("https://x.apple.com/b.1280x720.h264lc.U.p.m4v") > video_width("https://x.apple.com/c.640x384.h264lc.U.p.m4v"));
+    assert_eq!(video_width("https://x.apple.com/unknown.m4v"), 0);
+}
+
+/// Endereco da previa do clipe na Apple, ou vazio. Consulta a regiao local e os EUA em paralelo
+/// e escolhe sempre a maior resolucao compativel. So aceita o mesmo titulo e o mesmo artista.
 pub fn apple(title: &str, artist: &str) -> Result<String> {
     let mut geo = [0u16; 8];
     unsafe { GetUserDefaultGeoName(&mut geo) };
     let country = if geo[0] >= 65 && geo[1] >= 65 && geo[2] == 0 { String::from_utf16_lossy(&geo[..2]) } else { "US".into() };
-    let ask = format!("https://itunes.apple.com/search?country={country}&media=musicVideo&entity=musicVideo&limit=25&term={}", Uri::EscapeComponent(&HSTRING::from(format!("{} {artist}", short(title))))?.to_string_lossy());
-    let text = HttpClient::new()?.GetStringAsync(&Uri::CreateUri(&HSTRING::from(ask))?)?.join()?;
-    pick(&text.to_string_lossy(), title, artist)
+    let regions: Vec<&str> = if country == "US" { vec!["US"] } else { vec![country.as_str(), "US"] };
+    let term = Uri::EscapeComponent(&HSTRING::from(format!("{} {artist}", short(title))))?.to_string_lossy();
+    let results: Vec<String> = std::thread::scope(|s| {
+        let handles: Vec<_> = regions.into_iter().map(|region| {
+            let term = term.clone();
+            s.spawn(move || {
+                let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+                let client = HttpClient::new().ok()?;
+                let ask = format!("https://itunes.apple.com/search?country={region}&media=musicVideo&entity=musicVideo&limit=50&term={term}");
+                let text = client.GetStringAsync(&Uri::CreateUri(&HSTRING::from(ask)).ok()?).ok()?.join().ok()?;
+                pick(&text.to_string_lossy(), title, artist).ok().filter(|u| !u.is_empty())
+            })
+        }).collect();
+        handles.into_iter().filter_map(|h| h.join().ok().flatten()).collect()
+    });
+    let mut best = String::new();
+    for url in results {
+        if best.is_empty() || video_width(&url) > video_width(&best) {
+            best = url;
+        }
+    }
+    Ok(best)
 }
 
 fn pick(json: &str, title: &str, artist: &str) -> Result<String> {
     let (name, who) = (plain(&short(title)), plain(artist));
     if name.is_empty() || who.is_empty() { return Ok(String::new()) }
     let all = JsonObject::Parse(&HSTRING::from(json))?.GetNamedArray(h!("results"))?;
-    // o mesmo clipe pode estar em mais de uma resolucao: fica a maior
-    let wide = |url: &str| url.split('.').filter_map(|p| p.split(['w', 'x']).next()?.parse::<i32>().ok()).find(|n| (100..10000).contains(n)).unwrap_or(0);
     let mut best = String::new();
     // na segunda volta basta um dos artistas: o Spotify informa todos, a Apple as vezes so o principal
+    let artists: Vec<_> = artist.split([',', ';']).map(plain).filter(|a| !a.is_empty()).collect();
     for turn in 0..2 {
         for i in 0..all.Size()? {
             let Ok(v) = all.GetObjectAt(i) else { continue };
             let get = |k: &HSTRING| v.GetNamedString(k).map(|s| s.to_string_lossy()).unwrap_or_default();
             let by = plain(&get(h!("artistName")));
-            let same = if turn == 0 { format!(" {by} ").contains(&format!(" {who} ")) } else { format!(" {who} ").contains(&format!(" {by} ")) };
+            let same = if turn == 0 { format!(" {by} ").contains(&format!(" {who} ")) } else { artists.contains(&by) || artists.iter().any(|a| by.starts_with(&format!("{a} feat ")) || by.starts_with(&format!("{a} featuring "))) };
             if by.is_empty() || !same || plain(&short(&get(h!("trackName")))) != name { continue }
             let url = get(h!("previewUrl"));
             let host = url.strip_prefix("https://").and_then(|u| u.split('/').next()).unwrap_or("");
-            if host.ends_with(".apple.com") && (best.is_empty() || wide(&url) > wide(&best)) { best = url }
+            if (host.ends_with(".apple.com") || host.ends_with(".mzstatic.com")) && (best.is_empty() || video_width(&url) > video_width(&best)) { best = url }
         }
         if !best.is_empty() { break }
     }
@@ -118,6 +169,8 @@ impl Drop for Player { fn drop(&mut self) { unsafe { let _ = self.engine.Shutdow
 pub struct Clip { url: Option<String>, player: Option<Player>, light: f64, started: bool }
 
 impl Clip {
+    pub fn loading_or_playing(&self) -> bool { self.player.is_some() }
+
     pub fn show(&mut self, gpu: &Gpu, url: Option<String>) {
         if url == self.url { return }
         (self.player, self.light) = (None, 0.0);
@@ -135,10 +188,11 @@ impl Clip {
         unsafe {
             if run != p.run { p.run = run; let _ = if run { p.engine.Play() } else { p.engine.Pause() }; }
             if state & PLAYING == 0 { return false }
-            if p.image.is_none() {
-                let (mut w, mut h) = (0, 0);
-                if p.engine.GetNativeVideoSize(Some(&mut w), Some(&mut h)).is_err() || w == 0 || h == 0 { return false }
+            let (mut w, mut h) = (0, 0);
+            if p.engine.GetNativeVideoSize(Some(&mut w), Some(&mut h)).is_err() || w == 0 || h == 0 { return false }
+            if p.image.as_ref().is_none_or(|t| t.tex.w != w || t.tex.h != h) {
                 p.image = gpu.target(w, h, false).ok();
+                p.last = -1;
             }
             let Some(image) = &p.image else { return false };
             let mut new = false;
@@ -173,10 +227,85 @@ fn open(gpu: &Gpu, url: &str, started: &mut bool) -> Result<Player> {
         let engine = factory.CreateInstance(0, &a)?;
         engine.SetMuted(true)?; // o som e o do Spotify que ja esta tocando
         engine.SetLoop(true)?;
-        engine.SetSource(&BSTR::from(url))?;
+        let source = best_hls(url).unwrap_or_else(|| url.to_string());
+        engine.SetSource(&BSTR::from(source))?;
         engine.Play()?;
         Ok(Player { engine, state, _manager: manager, image: None, last: -1, run: true })
     }
+}
+
+/// For Apple HLS master playlists, select the highest-resolution H.264 variant
+/// (<= 2160p) so Media Foundation starts sharp immediately instead of locking
+/// onto the lowest adaptive tier. Falls back to the master URL on any error.
+fn best_hls(master_url: &str) -> Option<String> {
+    let path = master_url.split('?').next().unwrap_or(master_url);
+    if !path.ends_with(".m3u8") { return None }
+    let body = HttpClient::new().ok()?.GetStringAsync(&Uri::CreateUri(&HSTRING::from(master_url)).ok()?).ok()?.join().ok()?.to_string_lossy();
+    pick_hls_variant(&body, master_url)
+}
+
+fn pick_hls_variant(playlist: &str, base_url: &str) -> Option<String> {
+    let base_prefix = base_url.rsplit_once('/').map(|(p, _)| format!("{p}/"))?;
+    let mut best: Option<(bool, u64, u64, String)> = None;
+    let mut pending: Option<(bool, u64, u64)> = None;
+    for raw in playlist.lines() {
+        let line = raw.trim();
+        if let Some(info) = line.strip_prefix("#EXT-X-STREAM-INF:") {
+            let mut w = 0u64;
+            let mut h = 0u64;
+            let mut bw = 0u64;
+            let is_avc = info.contains("avc1");
+            for part in info.split(',') {
+                if let Some(res) = part.strip_prefix("RESOLUTION=") {
+                    if let Some((ws, hs)) = res.split_once('x') {
+                        w = ws.parse().unwrap_or(0);
+                        h = hs.parse().unwrap_or(0);
+                    }
+                } else if let Some(b) = part.strip_prefix("BANDWIDTH=") {
+                    bw = b.parse().unwrap_or(0);
+                }
+            }
+            let pixels = if h <= 2160 { w.saturating_mul(h) } else { 0 };
+            pending = (pixels > 0).then_some((is_avc, pixels, bw));
+        } else if !line.is_empty() && !line.starts_with('#') {
+            if let Some((is_avc, pixels, bw)) = pending.take() {
+                let candidate = if line.starts_with("https://") {
+                    line.to_string()
+                } else if line.starts_with('/') {
+                    continue;
+                } else {
+                    format!("{base_prefix}{line}")
+                };
+                let host = candidate.strip_prefix("https://").and_then(|s| s.split('/').next()).unwrap_or("");
+                if !(host.ends_with(".mzstatic.com") || host.ends_with(".itunes.apple.com") || host.ends_with(".apple.com")) {
+                    continue;
+                }
+                let rank = (is_avc, pixels, bw);
+                if best.as_ref().is_none_or(|b| rank > (b.0, b.1, b.2)) {
+                    best = Some((is_avc, pixels, bw, candidate));
+                }
+            }
+        }
+    }
+    best.map(|b| b.3)
+}
+
+#[test]
+fn hls_picks_highest_avc_variant() {
+    let master = "\
+#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=263923,CODECS=\"avc1.64001f\",RESOLUTION=310x414
+low.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=11287731,CODECS=\"avc1.640028\",RESOLUTION=1080x1440
+hd.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=26796986,CODECS=\"hvc1.2.20000000\",RESOLUTION=2048x2732
+hevc.m3u8
+";
+    assert_eq!(
+        pick_hls_variant(master, "https://mvod.itunes.apple.com/dir/master.m3u8").as_deref(),
+        Some("https://mvod.itunes.apple.com/dir/hd.m3u8")
+    );
+    assert!(pick_hls_variant("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=100,RESOLUTION=640x480\nhttps://evil.invalid/v.m3u8\n", "https://mvod.itunes.apple.com/dir/master.m3u8").is_none());
 }
 
 #[cfg(test)]
@@ -188,11 +317,236 @@ mod tests {
         assert_eq!(plain("Águas de Março!"), "aguas de marco");
     }
     #[test]
+    fn apple_cdn() {
+        let j = r#"{"results":[{"trackName":"Sophie Marceau","artistName":"Test","previewUrl":"https://video.mzstatic.com/test.m4v"}]}"#;
+        assert_eq!(pick(j, "Sophie Marceau", "Test").unwrap(), "https://video.mzstatic.com/test.m4v");
+        assert_eq!(pick(j, "Sophie Marceau", "Other").unwrap(), "");
+    }
+    #[test]
     fn choice() {
         let j = r#"{"results":[{"trackName":"Song (Live)","artistName":"Ana","previewUrl":"https://a.apple.com/x.640x360.m4v"},{"trackName":"Song","artistName":"Ana","previewUrl":"https://a.apple.com/y.640x360.m4v"},{"trackName":"Song (Official Video)","artistName":"Ana","previewUrl":"https://a.apple.com/z.1280x720.m4v"},{"trackName":"Song","artistName":"Bia","previewUrl":"https://a.apple.com/w.m4v"},{"trackName":"Song","artistName":"Caio","previewUrl":"https://mal.com/w.m4v"}]}"#;
         assert_eq!(pick(j, "Song", "Ana").unwrap(), "https://a.apple.com/z.1280x720.m4v");
         assert_eq!(pick(j, "Song", "Bia, Léo").unwrap(), "https://a.apple.com/w.m4v");
+        assert_eq!(pick(j, "Song", "Bia Junior").unwrap(), "");
         assert_eq!(pick(j, "Song", "Caio").unwrap(), "");
         assert_eq!(pick(j, "Other", "Ana").unwrap(), "");
     }
+}
+
+fn art_rank(title: &str, artist: &str, album: &str, song: &str, by: &str, record: &str) -> Option<u8> {
+    if plain(title) != plain(song) || plain(artist) != plain(by) || plain(by).is_empty() { return None }
+    let exact = !album.is_empty() && plain(album) == plain(record);
+    if !album.is_empty() && !exact && plain(&short(album)) != plain(&short(record)) { return None }
+    Some(if exact { 2 } else { 1 })
+}
+
+#[test]
+fn artwork_match() {
+    assert_eq!(art_rank("A","B","C","a","b","C"),Some(2));
+    assert_eq!(art_rank("A","B","C","A","B","Other"),None);
+    assert_eq!(art_rank("A","B","C","A (Live)","B","C"),None);
+}
+
+pub fn artwork(title: &str, artist: &str, album: &str, native: bool, motion: std::sync::mpsc::Sender<MotionEvent>) -> Result<crate::cover::Pic> {
+    use windows::{Data::Json::JsonArray,Storage::Streams::DataReader};
+    let client = HttpClient::new()?;
+    let term = Uri::EscapeComponent(&HSTRING::from(format!("{title} {artist}")))?.to_string_lossy();
+    for apple in [true,false] {
+        if !apple && native { break }
+        let query = if apple { format!("https://itunes.apple.com/search?entity=song&limit=20&term={term}") }
+            else { format!("https://api.deezer.com/search?limit=20&q={term}") };
+        let Ok(body) = client.GetStringAsync(&Uri::CreateUri(&HSTRING::from(query))?)?.join() else { continue };
+        let Ok(json) = JsonObject::Parse(&body) else { continue };
+        let Ok(items): Result<JsonArray> = json.GetNamedArray(if apple { h!("results") } else { h!("data") }) else { continue };
+        let mut choices = vec![];
+        let mut album_id = None;
+        for i in 0..items.Size()?.min(20) {
+            let Ok(item) = items.GetObjectAt(i) else { continue };
+            let field = |obj: &JsonObject, key: &HSTRING| obj.GetNamedString(key).map(|v| v.to_string_lossy()).unwrap_or_default();
+            let (song,by,record,url) = if apple {
+                (field(&item,h!("trackName")),field(&item,h!("artistName")),field(&item,h!("collectionName")),field(&item,h!("artworkUrl100")).replace("100x100bb","600x600bb"))
+            } else {
+                let (Ok(a),Ok(b)) = (item.GetNamedObject(h!("artist")),item.GetNamedObject(h!("album"))) else { continue };
+                (field(&item,h!("title")),field(&a,h!("name")),field(&b,h!("title")),field(&b,h!("cover_xl")))
+            };
+            let Some(rank) = art_rank(title,artist,album,&song,&by,&record) else { continue };
+            if apple && (album.is_empty() || rank == 2) && album_id.is_none() {
+                album_id = item.GetNamedNumber(h!("collectionId")).ok().map(|n| n as u64);
+            }
+            let host = url.strip_prefix("https://").and_then(|u| u.split('/').next()).unwrap_or("");
+            if host.ends_with(if apple { ".mzstatic.com" } else { ".dzcdn.net" }) { choices.push((rank,url)) }
+        }
+        if let Some(id) = album_id {
+            let tx = motion.clone();
+            let _ = std::thread::Builder::new().spawn(move || {
+                unsafe { let _ = CoInitializeEx(None, COINIT_MULTITHREADED); }
+                if let Ok(url) = public_motion(id) && !url.is_empty() { let _ = tx.send(MotionEvent::Url(url)); }
+            });
+        }
+        choices.sort_by_key(|v| std::cmp::Reverse(v.0));
+        choices.dedup();
+        for (_,url) in choices.into_iter().take(2) {
+            let Ok(buf) = client.GetBufferAsync(&Uri::CreateUri(&HSTRING::from(url))?)?.join() else { continue };
+            if buf.Length()? > 8_000_000 { continue }
+            let mut bytes = vec![0;buf.Length()? as usize];
+            DataReader::FromBuffer(&buf)?.ReadBytes(&mut bytes)?;
+            if let Ok(pic) = crate::cover::Pic::decode(&bytes,600) { return Ok(pic) }
+        }
+    }
+    Err(Error::from_hresult(HRESULT(0x80004005u32 as i32)))
+}
+
+// Only explicit album video metadata from the public page. Never use a song preview.
+// Query the album separately. Radio edits, localized titles and featured artists
+// regularly prevent a song search from identifying the release even when album data is exact.
+fn album_match(artist: &str, album: &str, by: &str, record: &str) -> bool {
+    let (a,b) = (plain(artist),plain(by));
+    let (first_a,first_b) = (plain(crate::scene::primary_artist(artist)),plain(crate::scene::primary_artist(by)));
+    let same_artist = a == b || first_a == first_b && ((a == first_a) != (b == first_b));
+    !a.is_empty() && !b.is_empty() && !plain(album).is_empty() &&
+    same_artist && plain(album)==plain(record)
+}
+
+#[test]
+fn album_not_track() {
+    assert!(album_match("Artiste","Été","ARTISTE","Ete"));
+    assert!(!album_match("Artiste","Record","Artiste","Record (Live)"));
+    assert!(!album_match("Artiste","Record","Autre","Record"));
+    assert!(album_match("Artiste, Invitée","Record","Artiste","Record"));
+    assert!(!album_match("Artiste, Invitée","Record","Artiste, Autre","Record"));
+    assert!(!album_match("Artiste, Invitée","Record","Artiste","Different"));
+    assert!(!album_match("Artiste","","Artiste",""));
+}
+
+pub fn apple_album_motion(artist: &str,album: &str,tx: Sender<MotionEvent>) -> Result<()> {
+    if album.trim().is_empty() || artist.trim().is_empty() { return Ok(()) }
+    let client = HttpClient::new()?;
+    let term = Uri::EscapeComponent(&HSTRING::from(format!("{album} {}",crate::scene::primary_artist(artist))))?.to_string_lossy();
+    let page = format!("https://itunes.apple.com/search?entity=album&limit=20&term={term}");
+    let body = client.GetStringAsync(&Uri::CreateUri(&HSTRING::from(page))?)?.join()?;
+    let matches = JsonObject::Parse(&body)?.GetNamedArray(h!("results"))?;
+    let mut ids = Vec::new();
+    let mut unavailable = false;
+    for index in 0..matches.Size()?.min(20) {
+        let Ok(item) = matches.GetObjectAt(index) else { continue };
+        let get = |key:&HSTRING| item.GetNamedString(key).map(|s|s.to_string_lossy()).unwrap_or_default();
+        if !album_match(artist,album,&get(h!("artistName")),&get(h!("collectionName"))) { continue }
+        let Ok(n) = item.GetNamedNumber(h!("collectionId")) else { continue };
+        let id = n as u64;
+        if id==0 || ids.contains(&id) { continue }
+        ids.push(id);
+        match public_motion(id) {
+            Ok(url) if !url.is_empty() => if tx.send(MotionEvent::Url(url)).is_err() { break },
+            Err(_) => unavailable = true,
+            _ => {}
+        }
+        if ids.len()>=2 { break }
+    }
+    if unavailable { Err(Error::from_hresult(HRESULT(0x80004005u32 as i32))) } else { Ok(()) }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "network: verify public motion metadata by album rather than song"]
+fn apple_album_live_lookup() -> Result<()> {
+    unsafe { let _ = CoInitializeEx(None,COINIT_MULTITHREADED); }
+    let (tx,rx) = channel();
+    apple_album_motion("Taylor Swift","1989 (Taylor's Version)",tx)?;
+    let MotionEvent::Url(url) = rx.try_recv().expect("expected an editorial asset for test album") else { panic!("source unavailable") };
+    assert!(url.starts_with("https://") && (url.contains(".m3u8") || url.contains(".mp4")));
+    Ok(())
+}
+
+fn public_motion(id: u64) -> Result<String> {
+    let page = format!("https://music.apple.com/us/album/{id}");
+    let html = HttpClient::new()?.GetStringAsync(&Uri::CreateUri(&HSTRING::from(page))?)?.join()?.to_string_lossy();
+    Ok(motion_url(&html).unwrap_or_default())
+}
+
+fn motion_url(html: &str) -> Option<String> {
+    for key in [
+        r#""videoArtwork""#,
+        r#""tallVideoArtwork""#,
+        r#""motionDetailSquare""#,
+        r#""motionSquareVideo1x1""#,
+        r#""motionDetailTall""#,
+        r#""motionTallVideo3x4""#,
+    ] {
+        for (offset,rest) in html.match_indices(key).take(16) {
+            let at = offset+rest.len();
+            let Some(block) = html[at..].trim_start().strip_prefix(':') else { continue };
+            if let Some(url) = motion_block(block.trim_start()) { return Some(url) }
+        }
+    }
+    None
+}
+
+fn motion_block(block: &str) -> Option<String> {
+    if !block.starts_with('{') { return None }
+    let mut depth = 0;
+    let mut quoted = false;
+    let mut escaped = false;
+    for (i,c) in block.char_indices() {
+        if escaped { escaped=false; continue }
+        if quoted && c == '\\' { escaped=true; continue }
+        if c == '"' { quoted=!quoted; continue }
+        if quoted { continue }
+        if c == '{' { depth+=1 }
+        if c == '}' {
+            depth-=1;
+            if depth==0 {
+                let body = block[..i].replace(r"\/","/").replace(r"\u0026","&").replace("&amp;","&");
+                return body.split('"').find(|url| {
+                    let Some((host,_)) = url.strip_prefix("https://").and_then(|s| s.split_once('/')) else { return false };
+                    let path = url.split('?').next().unwrap_or("");
+                    (host.ends_with(".mzstatic.com") || host.ends_with(".itunes.apple.com")) &&
+                    (path.ends_with(".m3u8") || path.ends_with(".mp4"))
+                }).map(str::to_owned)
+            }
+        }
+    }
+    None
+}
+
+#[test]
+fn apple_motion_variants() {
+    assert_eq!(motion_url(r#"{"videoArtwork": null,"tallVideoArtwork" : {"url":"https://v.mzstatic.com/t.mp4"}}"#).as_deref(),Some("https://v.mzstatic.com/t.mp4"));
+    assert_eq!(motion_url(r#"{"tallVideoArtwork":{"url":"https://v.mzstatic.com/t.mp4"},"videoArtwork":{"url":"https://v.mzstatic.com/s.mp4?a=b\u0026c=d"}}"#).as_deref(),Some("https://v.mzstatic.com/s.mp4?a=b&c=d"));
+    assert_eq!(motion_url(r#"{"videoArtwork":null,"preview":"https://v.mzstatic.com/other.mp4"}"#),None);
+}
+
+#[test]
+fn motion_is_not_preview() {
+    assert!(motion_url(r#"{"videoArtwork":null,"preview":"https://x.mzstatic.com/a.mp4"}"#).is_none());
+    assert!(motion_url(r#"{"videoArtwork":{"url":"https://x.mzstatic.com/a.m3u8"}}"#).is_some());
+    assert!(motion_url(r#"{"motionDetailSquare":{"video":"https://x.mzstatic.com/sq.m3u8"}}"#).as_deref() == Some("https://x.mzstatic.com/sq.m3u8"));
+    assert!(motion_url(r#"{"videoArtwork":{"url":"https://x.invalid/a.mp4"}}"#).is_none());
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "online: public album motion artwork, requires Direct3D and Media Foundation"]
+fn live_editorial_video() -> Result<()> {
+    unsafe { let _ = CoInitializeEx(None,COINIT_MULTITHREADED); }
+    let id = std::env::var("VIEWBAR_MOTION_TEST_ID").unwrap_or_else(|_| "1708308989".into()).parse::<u64>().unwrap();
+    let url = public_motion(id)?;
+    assert!(!url.is_empty(),"album {id}: no editorial video in page");
+    let gpu = Gpu::new(640,360)?;
+    let mut clip = Clip::default();
+    clip.show(&gpu,Some(url));
+    let before = Instant::now();
+    let mut times = Vec::new();
+    while before.elapsed() < Duration::from_secs(12) {
+        clip.step(&gpu,0.03,true);
+        let Some(p) = &clip.player else { break };
+        if p.last>=0 && times.last()!=Some(&p.last) { times.push(p.last); }
+        if times.len() >= 5 { break }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    let shape = clip.image().map(|(t,_)| (t.w,t.h));
+    println!("album={id} native={shape:?} frame_ticks={} elapsed_ms={}",times.len(),before.elapsed().as_millis());
+    assert!(times.len()>=5 && shape.is_some());
+    clip.show(&gpu,None);
+    assert!(clip.image().is_none());
+    Ok(())
 }

@@ -1,6 +1,6 @@
 //! View Bar Spotify, por jefimdev: o que esta tocando, dentro da barra do WinRust.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-mod app; mod backdrop; mod bars; mod clip; mod cover; mod customize; mod design; mod gfx; mod gpu; mod hotkeys; mod media; mod mirror; mod scene; mod settings; mod theme; mod title; mod volume; mod widget;
+mod cache; mod ttml; mod app; mod backdrop; mod bars; mod clip; mod cover; mod customize; mod design; mod gfx; mod gpu; mod hotkeys; mod media; mod mirror; mod scene; mod settings; mod theme; mod title; mod volume; mod widget;
 
 use std::{io::Write, sync::OnceLock};
 use windows::{Win32::{Globalization::GetUserDefaultUILanguage, System::Threading::*, UI::HiDpi::*}, core::*};
@@ -34,6 +34,7 @@ fn main() {
     }
     let born = std::time::Instant::now();
     std::panic::set_hook(Box::new(move |p| {
+        if back.is_some() { backdrop::restore_icons_after_panic(); }
         if let Some(l) = p.location() { log(&format!("panic {}:{}", l.file().rsplit(['\\', '/']).next().unwrap_or(""), l.line())) }
         // fecha e abre de novo, so se ja durou 1 min, para nao virar um ciclo
         if back.is_none() && born.elapsed().as_secs() > 60 && let Ok(exe) = std::env::current_exe() { let _ = std::process::Command::new(exe).spawn(); }

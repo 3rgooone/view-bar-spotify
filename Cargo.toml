@@ -18,6 +18,7 @@ version = "0.101"
 features = [
     "Foundation",
     "Data_Json",
+    "Data_Xml_Dom",
     "Foundation_Collections",
     "Media",
     "Media_Control",
@@ -49,6 +50,7 @@ features = [
     "Win32_System_Registry",
     "Win32_System_StationsAndDesktops",
     "Win32_System_Ole",
+    "Win32_System_Power",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_System_Variant",

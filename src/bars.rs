@@ -3,7 +3,7 @@ use windows::{Win32::{Foundation::*, Graphics::Gdi::*, System::Threading::*, UI:
 
 /// Barra em uso. usable = visivel, dentro da tela e sem programa em tela cheia no monitor dela.
 #[derive(Clone, Copy)]
-pub struct Bar { pub index: usize, pub hwnd: HWND, pub rect: RECT, pub tray: i32, pub scale: f64, pub top: bool, pub usable: bool }
+pub struct Bar { pub index: usize, pub hwnd: HWND, pub rect: RECT, pub monitor: RECT, pub tray: i32, pub scale: f64, pub top: bool, pub usable: bool }
 
 fn find(class: PCWSTR) -> Option<HWND> { unsafe { FindWindowW(class, None).ok() } }
 fn rect(h: HWND) -> Option<RECT> { let mut r = RECT::default(); unsafe { GetWindowRect(h, &mut r).ok()? }; Some(r) }
@@ -43,7 +43,7 @@ pub fn get(index: usize) -> Option<Bar> {
     let (mon, m) = monitor(hwnd);
     let inside = r.top >= m.top - 2 && r.bottom <= m.bottom + 2;
     let usable = unsafe { IsWindowVisible(hwnd).as_bool() } && inside && r.right - r.left > r.bottom - r.top && !fullscreen(mon, m);
-    Some(Bar { index, hwnd, rect: r, tray, scale, top: r.top + r.bottom < m.top + m.bottom, usable })
+    Some(Bar { index, hwnd, rect: r, monitor: m, tray, scale, top: r.top + r.bottom < m.top + m.bottom, usable })
 }
 
 fn fullscreen(mon: HMONITOR, m: RECT) -> bool {
