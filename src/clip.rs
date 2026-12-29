@@ -14,10 +14,6 @@ pub struct Videos { known: HashMap<String, String>, busy: bool, current: String,
 impl Videos {
     pub fn new() -> Videos { Videos { known: HashMap::new(), busy: false, current: String::new(), again: None, link: channel() } }
 
-    pub fn pending(&self, m: &Snap) -> bool {
-        self.busy && !self.known.contains_key(&format!("{}\t{}", m.title, m.artist))
-    }
-
     /// Endereco da previa, ou None: ainda nao se sabe ou nao tem.
     pub fn get(&mut self, m: &Snap) -> Option<String> {
         while let Ok((key, url)) = self.link.1.try_recv() {
@@ -70,25 +66,30 @@ pub fn apple(title: &str, artist: &str) -> Result<String> {
     let country = if geo[0] >= 65 && geo[1] >= 65 && geo[2] == 0 { String::from_utf16_lossy(&geo[..2]) } else { "US".into() };
     let regions: Vec<&str> = if country == "US" { vec!["US"] } else { vec![country.as_str(), "US"] };
     let term = Uri::EscapeComponent(&HSTRING::from(format!("{} {artist}", short(title))))?.to_string_lossy();
-    let results: Vec<String> = std::thread::scope(|s| {
+    let results: Vec<Option<String>> = std::thread::scope(|s| {
         let handles: Vec<_> = regions.into_iter().map(|region| {
             let term = term.clone();
-            s.spawn(move || {
+            s.spawn(move || -> Option<String> {
                 let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
                 let client = HttpClient::new().ok()?;
                 let ask = format!("https://itunes.apple.com/search?country={region}&media=musicVideo&entity=musicVideo&limit=50&term={term}");
                 let text = client.GetStringAsync(&Uri::CreateUri(&HSTRING::from(ask)).ok()?).ok()?.join().ok()?;
-                pick(&text.to_string_lossy(), title, artist).ok().filter(|u| !u.is_empty())
+                pick(&text.to_string_lossy(), title, artist).ok()
             })
         }).collect();
-        handles.into_iter().filter_map(|h| h.join().ok().flatten()).collect()
+        handles.into_iter().map(|h| h.join().ok().flatten()).collect()
     });
+    let mut any_ok = false;
     let mut best = String::new();
-    for url in results {
-        if best.is_empty() || video_width(&url) > video_width(&best) {
-            best = url;
+    for res in results {
+        if let Some(url) = res {
+            any_ok = true;
+            if !url.is_empty() && (best.is_empty() || video_width(&url) > video_width(&best)) {
+                best = url;
+            }
         }
     }
+    if !any_ok { return Err(Error::from_hresult(HRESULT(0x80004005u32 as i32))) }
     Ok(best)
 }
 
@@ -227,8 +228,7 @@ fn open(gpu: &Gpu, url: &str, started: &mut bool) -> Result<Player> {
         let engine = factory.CreateInstance(0, &a)?;
         engine.SetMuted(true)?; // o som e o do Spotify que ja esta tocando
         engine.SetLoop(true)?;
-        let source = best_hls(url).unwrap_or_else(|| url.to_string());
-        engine.SetSource(&BSTR::from(source))?;
+        engine.SetSource(&BSTR::from(url))?;
         engine.Play()?;
         Ok(Player { engine, state, _manager: manager, image: None, last: -1, run: true })
     }
@@ -460,7 +460,10 @@ fn apple_album_live_lookup() -> Result<()> {
 fn public_motion(id: u64) -> Result<String> {
     let page = format!("https://music.apple.com/us/album/{id}");
     let html = HttpClient::new()?.GetStringAsync(&Uri::CreateUri(&HSTRING::from(page))?)?.join()?.to_string_lossy();
-    Ok(motion_url(&html).unwrap_or_default())
+    let url = motion_url(&html).unwrap_or_default();
+    if url.is_empty() { return Ok(url) }
+    // Resolve best HLS variant here on the worker thread, never on the backdrop UI thread.
+    Ok(best_hls(&url).unwrap_or(url))
 }
 
 fn motion_url(html: &str) -> Option<String> {

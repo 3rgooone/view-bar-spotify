@@ -177,6 +177,10 @@ pub fn run(pid: u32) -> Result<()> {
         let design = Design::load();
         scene.apply(&gpu, design.clone());
         scene.show_clock();
+        if settings::text("v2_notice").as_deref() != Some("1") {
+            settings::set("v2_notice", Some("1"));
+            scene.toast(t("New: Lyrics, Motion art & Tunnel (off). Enable in Customize. Lyrics/motion go online.", "Novo: Letras, Capa animada e Túnel (desligados). Ative em Personalizar. Usam serviços online.").into());
+        }
         let now = Instant::now();
         let mut b = Back {
             desktop, host, picture, mouse, parent: OpenProcess(PROCESS_SYNCHRONIZE, false, pid).unwrap_or_default(), pid,
@@ -421,23 +425,26 @@ impl Back {
     fn show_clip(&mut self) {
         let m = media::snap();
         let want = self.design.clip && self.motion != Motion::Still && m.id.is_some() && m.spotify();
+        self.mirror.set(want, want && !self.covered && (m.playing || self.mirror.on()));
+        if self.covered { return }
         if m.track != self.track || m.title != self.title {
             (self.track, self.since, self.title) = (m.track, Instant::now(), m.title.clone());
             self.clip.show(&self.gpu, None);
         }
-        let url = if want && !self.covered && m.playing { self.videos.get(&m) } else { None };
-        if !want || url.is_some() { self.clip.show(&self.gpu, url) }
-        let waiting = self.videos.pending(&m) && self.since.elapsed() < Duration::from_millis(1500);
-        let fallback = self.design.clip && want && self.clip.image().is_none() && !waiting && (!self.clip.loading_or_playing() || self.since.elapsed() > Duration::from_secs(3));
-        self.mirror.set(fallback, fallback && !self.covered && (m.playing || self.mirror.on()));
-        if self.covered { return }
+        // Prefer Spotify's full video first; fall back to the Apple preview after 6 seconds.
         let target = if self.overlay_wall.is_some() { &self.overlay_target } else { &self.target };
-        if fallback && self.mirror.found().is_some() {
+        if want && self.mirror.found().is_some() {
             if self.mirror.on() {
                 if self.mirror.follow() { return }
-            } else if self.mirror.open(&self.gpu, CLASS, target) { return }
+            } else {
+                self.clip.show(&self.gpu, None);
+                if self.mirror.open(&self.gpu, CLASS, target) { return }
+            }
         }
         if self.mirror.on() { self.mirror.close(&self.gpu, target) }
+        let late = self.since.elapsed() > Duration::from_secs(6);
+        let url = if want && late { self.videos.get(&m) } else { None };
+        if !want || late || url.is_some() || !m.playing { self.clip.show(&self.gpu, url) }
     }
 
     // ---------- quadros ----------

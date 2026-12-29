@@ -588,7 +588,7 @@ impl Card {
             y += self.texts[1].as_ref().map_or(0.0, |t| t.height()) + 2.0;
             g.write(&self.texts[2], 126.0, y, th.dim, 1.0, false);
             y += self.texts[2].as_ref().map_or(0.0, |t| t.height()) + 5.0;
-            if m.spotify() && settings::text("lyrics").as_deref() != Some("nao") && !self.lines.is_empty() && y <= 96.0 {
+            if m.spotify() && settings::text("lyrics").as_deref() == Some("sim") && !self.lines.is_empty() && y <= 96.0 {
                 let pos = (m.end as f64 * m.part()) as i64;
                 let idx = self.lines.partition_point(|l| l.0 <= pos).saturating_sub(1);
                 if let Some((line_start, line)) = self.lines.get(idx) && !line.is_empty() {
@@ -661,9 +661,9 @@ fn rows() -> Vec<Row> {
         Row { off, ..group("Background", "Papel de parede", SCENERIES.iter().map(|(e, p, v)| (*e, *p, Act::Scenery(*v), *v == back)).collect()) },
         Row { off, ..group("Title effect", "Efeito do título", TITLES.iter().map(|(e, p, v)| (*e, *p, Act::Title(*v), *v == fx)).collect()) },
         Row { off, ..group("Music video", "Clipe da música", vec![("Show", "Mostrar", Act::Clip(true), clip), ("Off", "Desligado", Act::Clip(false), !clip)]) },
-        Row { off, ..row("Lyrics", "Letras", Act::Lyrics, s::text("lyrics").as_deref() != Some("nao")) },
-        Row { off, ..row("Motion artwork", "Capa animada", Act::ArtMotion, s::text("art_motion").as_deref() != Some("nao")) },
-        Row { off, ..row("Music tunnel", "Túnel musical", Act::Tunnel, s::text("music_tunnel").as_deref() != Some("nao")) },
+        Row { off, ..row("Lyrics", "Letras", Act::Lyrics, s::text("lyrics").as_deref() == Some("sim")) },
+        Row { off, ..row("Motion artwork", "Capa animada", Act::ArtMotion, s::text("art_motion").as_deref() == Some("sim")) },
+        Row { off, ..row("Music tunnel", "Túnel musical", Act::Tunnel, s::text("music_tunnel").as_deref() == Some("sim")) },
         row("Customize…", "Personalizar…", Act::Custom, false),
         line(),
         row("Reset position", "Voltar à posição padrão", Act::Reset, false),

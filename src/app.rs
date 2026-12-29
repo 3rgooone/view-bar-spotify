@@ -164,9 +164,9 @@ fn act(a: &mut App, all: &mut [Widget], owner: usize, what: Act) {
         Act::Scenery(s) => customize::set_scenery(s),
         Act::Title(t) => t.save(),
         Act::Clip(on) => settings::set("clipe", if on { None } else { Some("nao") }),
-        Act::Lyrics => { let on = settings::text("lyrics").as_deref() != Some("nao"); settings::set("lyrics", if on { Some("nao") } else { Some("sim") }); }
-        Act::ArtMotion => { let on = settings::text("art_motion").as_deref() != Some("nao"); settings::set("art_motion", if on { Some("nao") } else { Some("sim") }); }
-        Act::Tunnel => { let on = settings::text("music_tunnel").as_deref() != Some("nao"); settings::set("music_tunnel", if on { Some("nao") } else { Some("sim") }); }
+        Act::Lyrics => { let on = settings::text("lyrics").as_deref() == Some("sim"); settings::set("lyrics", if on { None } else { Some("sim") }); }
+        Act::ArtMotion => { let on = settings::text("art_motion").as_deref() == Some("sim"); settings::set("art_motion", if on { None } else { Some("sim") }); }
+        Act::Tunnel => { let on = settings::text("music_tunnel").as_deref() == Some("sim"); settings::set("music_tunnel", if on { None } else { Some("sim") }); }
         Act::Reset3d => settings::set_many(&[("fundo_lugar", None), ("nome_x", None), ("nome_y", None)]),
         Act::Custom => customize::open(),
         Act::Reset => all[owner].set_offset(None),

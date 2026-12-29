@@ -812,7 +812,7 @@ pub struct Scene {
     lyrics: bool, lines: Vec<(i64,String)>, line: usize,
     w: f64, h: f64, k: f64, p: f64, n: f64, pub middle: bool,
     o: Option<Design>, m: Arc<Snap>, shapes: Shapes, face: String,
-    c: Colors, from: Rgb, to: Rgb, fade: f64, dirty: Dirty,
+    c: Colors, from: Rgb, to: Rgb, to_secondary: Option<Rgb>, fade: f64, dirty: Dirty,
     panel: Option<Panel>, land: Vec<Sprite>, sky: Option<Sprite>, low: Target, orb: Option<Sprite>, ring: Option<Sprite>, clock: Option<(Sprite, f64, f64)>,
     image: Option<(Tex, f64, f64, f64, f64)>, solid: Rgb, mode: Mode,
     word: Option<Tex>, look: usize, art: u32, arts: (Sender<(u32, usize, Pic)>, Receiver<(u32, usize, Pic)>), making: Option<String>, busy: bool,
@@ -843,7 +843,7 @@ impl Scene {
             verse_candidates: vec![], verse_selected: None, verse_duration: -1, backing: vec![], opposite: vec![], fetch: None, requested: false, verse: None, verse_hover: None, verse_hover_boxes: vec![], verse_hits: vec![], verse_heights: vec![], advance_ms: 0, scroll_head: 0, scroll_rows: 1.0, shift: 0.0, word_tick: -1, motion_start: None, motion_player: Default::default(), motion_rx: None, motion_failed: false, animate: crate::settings::text("art_motion").as_deref() == Some("sim"),
             lyrics: crate::settings::text("lyrics").as_deref() == Some("sim"), lines: vec![], line: 0,
             w, h, k, p: k, n: k, middle: true, o: None, m: Default::default(), shapes, face: gpu.g.font(&["Segoe UI Variable Display".into(), "Segoe UI".into()]),
-            c: Colors::of(PURPLE), from: PURPLE, to: PURPLE, fade: 1.0, dirty: Dirty::default(),
+            c: Colors::of(PURPLE), from: PURPLE, to: PURPLE, to_secondary: None, fade: 1.0, dirty: Dirty::default(),
             panel: None, land: vec![], sky: None, low, orb: None, ring: None, clock: None, image: None, solid: BLACK, mode: Mode::Smoke,
             word: None, look: 0, art: 0, arts: channel(), making: None, busy: false, faces: [None, None], track: "?".into(), shown: u32::MAX, seen: false,
             time: Default::default(), clock_text: Default::default(), done: 0.0, toast: None, state: String::new(), hero_at: (0.0, 0.0), centre: (w / 2.0, h / 2.0), hot: Hit::None,
@@ -853,7 +853,7 @@ impl Scene {
 
     fn o(&self) -> &Design { self.o.as_ref().expect("design") }
     pub fn has_fx(&self) -> bool { self.o.as_ref().is_some_and(|o| o.fx != TitleFx::Off) }
-    fn music(&self) -> bool { self.m.id.is_some() && !self.m.title.is_empty() && self.m.spotify() }
+    fn music(&self) -> bool { self.m.id.is_some() && !self.m.title.is_empty() }
     pub fn has_panel(&self) -> bool { self.music() && self.o().panel }
     /// Onde o painel recebe o mouse, em pixels: esquerda, topo, direita, embaixo.
     pub fn area(&self) -> (f64, f64, f64, f64) {
@@ -861,16 +861,17 @@ impl Scene {
         (self.centre.0 - x, self.centre.1 - y, self.centre.0 + x, self.centre.1 + y)
     }
 
-    /// Union of the player card and visible lyrics hit boxes so clicking lyrics
-    /// works even when no fullscreen music video is active.
+    /// Union of the player card and visible lyrics hit boxes in screen pixels
+    /// so clicking lyrics works even when no fullscreen music video is active.
     pub fn hit_area(&self) -> (f64, f64, f64, f64) {
         let (mut l, mut t, mut r, mut b) = self.area();
-        if self.lyrics && !self.lines.is_empty() {
+        if self.lyrics && self.m.spotify() && !self.lines.is_empty() {
+            let (ox, oy, k) = self.verse_rect();
             for &(x, y, w, h, _) in &self.verse_hits {
-                l = l.min(x);
-                t = t.min(y);
-                r = r.max(x + w);
-                b = b.max(y + h);
+                l = l.min(ox + x * k);
+                t = t.min(oy + y * k);
+                r = r.max(ox + (x + w) * k);
+                b = b.max(oy + (y + h) * k);
             }
         }
         (l, t, r, b)
@@ -948,7 +949,7 @@ impl Scene {
             .unwrap_or(neutral);
         let to = cover::readable(base, BLACK);
         let secondary = if self.o().color.is_some() { None } else { pal.and_then(|(_, s)| s).map(|c| cover::readable(vivid(c), BLACK)) };
-        (self.from, self.to, self.fade) = (self.c.a, to, if still { 1.0 } else { 0.0 });
+        (self.from, self.to, self.to_secondary, self.fade) = (self.c.a, to, secondary, if still { 1.0 } else { 0.0 });
         if still || secondary.is_some() || !self.music() { self.c = Colors::of_with(to, secondary); self.dirty.colors = true }
         self.ring = None;
     }
@@ -1256,20 +1257,20 @@ impl Scene {
     }
 
     pub fn show_time(&mut self) {
-        let want_lyrics = crate::settings::text("lyrics").as_deref() != Some("nao");
+        let want_lyrics = crate::settings::text("lyrics").as_deref() == Some("sim");
         if want_lyrics != self.lyrics {
             self.lyrics = want_lyrics;
             if self.lyrics && self.lines.is_empty() && self.fetch.is_none() { self.requested = false }
             self.dirty.any = true;
         }
-        let want_motion = crate::settings::text("art_motion").as_deref() != Some("nao");
+        let want_motion = crate::settings::text("art_motion").as_deref() == Some("sim");
         if want_motion != self.animate {
             self.animate = want_motion;
             self.dirty.any = true;
         }
         let part = self.m.part();
         let pos = self.verse_position();
-        if self.lyrics && self.music() && !self.requested && self.lines.is_empty() && !self.m.title.is_empty() && !self.m.artist.is_empty() {
+        if self.lyrics && self.music() && self.m.spotify() && !self.requested && self.lines.is_empty() && !self.m.title.is_empty() && !self.m.artist.is_empty() {
             self.requested = true;
             self.fetch = Some(request_verses(&self.m));
         }
@@ -1373,7 +1374,7 @@ impl Scene {
         self.lift = ((t * 0.7 + 1.0).sin() * 4.0 * sway, (self.spin * PI / 180.0).sin().abs() * 95.0);
         if self.fade < 1.0 {
             self.fade = (self.fade + dt * 1.6).min(1.0);
-            self.c = Colors::of(mix(self.from, self.to, self.fade));
+            self.c = Colors::of_with(mix(self.from, self.to, self.fade), self.to_secondary);
             self.dirty.colors = true;
         }
         self.pulse = if self.has_fx() && force > 0.0 { beat * (0.6 + force * 0.3).min(1.0) * self.o().beat as f64 / 100.0 } else { 0.0 };
@@ -1492,8 +1493,8 @@ impl Scene {
         }
         let still = self.dirty.any || self.dirty.colors || self.dirty.text || self.dirty.seek || self.dirty.bar || self.dirty.clock;
         let now: Vec<f32> = [self.x, self.y, if self.live > 0.0 { self.t } else { 0.0 }, self.live, self.spin, self.fade, self.veil, self.pulse, self.amp, self.age.min(0.95), covers].map(|v| v as f32).to_vec();
-        let loading_lyrics = self.lyrics && self.fetch.is_some() && self.lines.is_empty() && self.music();
-        let singing = self.lyrics && !self.lines.is_empty() && self.music();
+        let loading_lyrics = self.lyrics && self.m.spotify() && self.fetch.is_some() && self.lines.is_empty() && self.music();
+        let singing = self.lyrics && self.m.spotify() && !self.lines.is_empty() && self.music();
         if loading_lyrics {
             if self.verse.is_none() { self.verse = Some(gpu.sprite(1200.0, 900.0, self.k, false)?) }
             let pulse = 0.06 + 0.05 * (self.t * 3.2).sin().abs();
@@ -1750,13 +1751,12 @@ impl Scene {
         if matches!(cover,Cover::Wallpaper) && o.dim > 0 {
             gpu.draw(Fx::Flat,None,&full([1.0,1.0]),&Const { cold:[0.0;4], ..k(o.dim as f64/100.0) },true);
         }
-        // Native 3D Music Tunnel: activates automatically when music is playing with no video clip.
-        // Zero external dependencies (no Sucrose/Lively/WebView needed), returns cleanly to the
-        // user's wallpaper on pause or stop.
+        // Native 3D Music Tunnel: opt-in (off by default), Spotify only when no video clip is playing.
         let tunnel_on = !matches!(cover, Cover::Behind | Cover::Clip(..))
             && self.m.playing
             && self.music()
-            && crate::settings::text("music_tunnel").as_deref() != Some("nao");
+            && self.m.spotify()
+            && crate::settings::text("music_tunnel").as_deref() == Some("sim");
         if tunnel_on {
             let face_idx = (self.spin_to / 180.0).round() as usize % 2;
             if let Some(tex) = self.motion_player.image().map(|v| v.0).or(self.faces[face_idx].as_ref()) {
@@ -2285,11 +2285,19 @@ fn hit_area_includes_visible_lyrics() -> Result<()> {
     let mut scene = Scene::new(&gpu)?;
     scene.apply(&gpu, Design::load());
     scene.lyrics = true;
+    let mut fixture = Snap::visual_fixture(0);
+    fixture.id = Some("Spotify.exe".into());
+    fixture.title = "Test".into();
+    scene.m = Arc::new(fixture);
     scene.lines = vec![(0, "Test lyric".into()), (10_000_000, "Next".into())];
     let base = scene.area();
+    let (ox, oy, k) = scene.verse_rect();
     scene.verse_hits = vec![(100.0, 200.0, 500.0, 60.0, 0)];
     let union = scene.hit_area();
-    assert!(union.0 <= base.0.min(100.0) && union.2 >= base.2.max(600.0));
+    assert!(union.0 <= base.0.min(ox + 100.0 * k) + 0.01);
+    assert!(union.1 <= base.1.min(oy + 200.0 * k) + 0.01);
+    assert!(union.2 >= base.2.max(ox + 600.0 * k) - 0.01);
+    assert!(union.3 >= base.3.max(oy + 260.0 * k) - 0.01);
     scene.lyrics = false;
     assert_eq!(scene.hit_area(), base);
     Ok(())
