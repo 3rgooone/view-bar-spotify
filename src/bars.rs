@@ -1,9 +1,11 @@
 //! Acha a barra, a bandeja, janelas em tela cheia e o espaco livre entre os icones.
 use windows::{Win32::{Foundation::*, Graphics::Gdi::*, System::Threading::*, UI::{HiDpi::GetDpiForWindow, WindowsAndMessaging::*}}, core::*};
 
-/// Barra em uso. usable = visivel, dentro da tela e sem programa em tela cheia no monitor dela.
+/// Barra em uso. usable = visivel e com um pedaco na tela; home = inteira na tela. A barra do WinRust desce da tela
+/// para um programa em tela cheia e volta: no caminho ela e usable, mas nao home. A do Windows nao sai: nela, um
+/// programa em tela cheia no monitor tira o usable.
 #[derive(Clone, Copy)]
-pub struct Bar { pub index: usize, pub hwnd: HWND, pub rect: RECT, pub monitor: RECT, pub tray: i32, pub scale: f64, pub top: bool, pub usable: bool }
+pub struct Bar { pub index: usize, pub hwnd: HWND, pub rect: RECT, pub monitor: RECT, pub tray: i32, pub scale: f64, pub top: bool, pub usable: bool, pub home: bool }
 
 fn find(class: PCWSTR) -> Option<HWND> { unsafe { FindWindowW(class, None).ok() } }
 fn rect(h: HWND) -> Option<RECT> { let mut r = RECT::default(); unsafe { GetWindowRect(h, &mut r).ok()? }; Some(r) }
@@ -41,9 +43,10 @@ pub fn get(index: usize) -> Option<Bar> {
     if let Some(t) = shell.and_then(|s| unsafe { FindWindowExW(Some(s), None, w!("TrayNotifyWnd"), None).ok() }).and_then(rect)
         && t.left > r.left && t.left < r.right { tray = t.left }
     let (mon, m) = monitor(hwnd);
-    let inside = r.top >= m.top - 2 && r.bottom <= m.bottom + 2;
-    let usable = unsafe { IsWindowVisible(hwnd).as_bool() } && inside && r.right - r.left > r.bottom - r.top && !fullscreen(mon, m);
-    Some(Bar { index, hwnd, rect: r, monitor: m, tray, scale, top: r.top + r.bottom < m.top + m.bottom, usable })
+    let home = r.top >= m.top - 2 && r.bottom <= m.bottom + 2;
+    let part = r.bottom > m.top && r.top < m.bottom;
+    let usable = unsafe { IsWindowVisible(hwnd).as_bool() } && part && r.right - r.left > r.bottom - r.top && (winrust() || home && !fullscreen(mon, m));
+    Some(Bar { index, hwnd, rect: r, monitor: m, tray, scale, top: r.top + r.bottom < m.top + m.bottom, usable, home })
 }
 
 fn fullscreen(mon: HMONITOR, m: RECT) -> bool {
@@ -69,6 +72,11 @@ pub fn keep_above(h: HWND, bar: HWND) {
             w = GetWindow(x, GW_HWNDPREV);
         }
     }
+}
+
+/// Muda a janela de lugar e mais nada: ela fica com o desenho e com a vez entre as outras janelas.
+pub fn move_to(h: HWND, x: i32, y: i32) {
+    unsafe { let _ = SetWindowPos(h, None, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE); }
 }
 
 /// Traz para a frente a janela de um programa aberto.

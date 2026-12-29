@@ -181,7 +181,7 @@ impl Widget {
     /// Mede o espaco livre ate os icones. Vale depois de duas leituras iguais, para um aviso passageiro nao contar.
     fn scan(&mut self, app: &App, now: bool) {
         if self.dragging || app.menu_open() { return }
-        let Some(bar) = bars::get(self.index).filter(|b| b.usable) else { return };
+        let Some(bar) = bars::get(self.index).filter(|b| b.usable && b.home) else { return }; // no caminho nao ha o que medir
         let s = bar.scale;
         let right = self.x + self.w;
         let left = right - (self.pill.now().max(self.small) * s) as i32 - 1;
@@ -206,6 +206,20 @@ impl Widget {
             settings::Where::Others => self.index > 0 || bars::others().is_empty(), // sem outra barra, fica na principal
             settings::Where::All => true,
         }
+    }
+
+    /// Entre dois passos: a barra desce da tela para um programa em tela cheia e volta, e o widget vai junto, some
+    /// com ela e volta com ela. true enquanto ela anda.
+    pub fn ride(&mut self, app: &mut App) -> bool {
+        if !self.shown || self.dragging { return false }
+        let Some(bar) = bars::get(self.index) else { return false };
+        if (bar.usable && self.allowed() && !app.hidden) != self.visible { self.place(app); return true }
+        if !self.visible { return false }
+        if bar.rect.top != self.y {
+            self.y = bar.rect.top;
+            bars::move_to(self.hwnd, self.x, self.y);
+        }
+        !bar.home
     }
 
     pub fn place(&mut self, app: &mut App) {
