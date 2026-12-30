@@ -285,16 +285,10 @@ fn search_lines(title: &str, artist: &str, album: &str, seconds: f64, exact: boo
     Ok(best)
 }
 
-// Independent Rust evaluation of the opacity curve in spicy-lyrics src/css/Lyrics/Mixed.css.
+// Standard cubic ease-out for line scrolling and opacity cross-fades.
 fn lyric_ease(progress: f64) -> f64 {
-    let (mut lo, mut hi) = (0.0,1.0);
-    for _ in 0..14 {
-        let t = (lo+hi)*0.5;
-        let u = 1.0-t;
-        let x = 3.0*u*u*t*0.61 + 3.0*u*t*t*0.88 + t*t*t;
-        if x < progress { lo=t } else { hi=t }
-    }
-    1.0-(1.0_f64-hi).powi(3)
+    let u = 1.0 - progress.clamp(0.0, 1.0);
+    1.0 - u * u * u
 }
 
 #[test]
@@ -303,10 +297,8 @@ fn ease_monotonic() {
     for i in 1..101 { assert!(lyric_ease(i as f64/100.0)>=lyric_ease((i-1) as f64/100.0)) }
 }
 
-// Spicy Lyrics LyricsAnimator.ts: ScaleRange and YOffsetRange, in em.
-// Spicy Lyrics DotAnimations: scale, baseline in em, opacity.
-// Spicy Lyrics Synced/Syllable.ts: never infer a vocal end from a long
-// line when a provider only supplied a start time.
+// Minimum gap between vocal lines (in 100 ns units) to show interlude dots.
+// Never infer a vocal end time when a provider only supplies line start times.
 const INSTRUMENTAL_MIN: i64 = 30_000_000;
 
 fn add_interludes(v: crate::ttml::Vocals) -> crate::ttml::Vocals {
@@ -351,52 +343,54 @@ fn instrumental_uses_last_voice() {
 fn dot_group(seconds: f64, duration: f64) -> (f64,f64) {
     let fade_in = (seconds/0.5).clamp(0.0,1.0);
     let remaining = duration-seconds;
-    let fade_out = (remaining/0.075).clamp(0.0,1.0);
-    let size = if seconds < 0.2 { 1.05*(seconds/0.2).max(0.0) }
-        else { 1.05+0.1*((seconds-0.2)/(duration-0.275).max(0.001)).clamp(0.0,1.0) };
+    let fade_out = (remaining/0.12).clamp(0.0,1.0);
+    let size = if seconds < 0.25 { (seconds/0.25).max(0.0) }
+        else { 1.0+0.1*((seconds-0.25)/(duration-0.37).max(0.001)).clamp(0.0,1.0) };
     (size*fade_out,fade_in*fade_out)
 }
 
 #[test]
 fn dot_group_edges() {
     assert_eq!(dot_group(0.0,4.0),(0.0,0.0));
-    assert_eq!(dot_group(0.2,4.0),(1.05,0.4));
+    assert_eq!(dot_group(0.25,4.0),(1.0,0.5));
     assert_eq!(dot_group(4.0,4.0),(0.0,0.0));
 }
 
 fn interlude_dot(time: f64, index: usize) -> (f64,f64,f64) {
     let t = (time * 3.0 - index as f64).clamp(0.0,1.0);
-    let scale = if t < 0.7 { 0.75 + 0.30*t/0.7 } else { 1.05 - (t-0.7)/6.0 };
-    let lift = if t < 0.9 { -0.12*t/0.9 } else { (t-1.0)*1.2 };
-    (scale,lift,0.35+0.65*(t/0.6).min(1.0))
+    let wave = (t * std::f64::consts::PI).sin();
+    let scale = 0.8 + 0.2*t + 0.08*wave;
+    let lift = -0.10*wave;
+    (scale,lift,0.35+0.65*t)
 }
 
 #[test]
 fn dots_in_order() {
-    assert_eq!(interlude_dot(0.0,0),(0.75,0.0,0.35));
+    assert_eq!(interlude_dot(0.0,0),(0.8,0.0,0.35));
     assert!(interlude_dot(0.25,0).2 > interlude_dot(0.25,1).2);
-    assert_eq!(interlude_dot(1.0,2),(1.0,0.0,1.0));
+    let (s,l,o) = interlude_dot(1.0,2);
+    assert!((s-1.0).abs()<1e-6 && l.abs()<1e-6 && (o-1.0).abs()<1e-6);
 }
 
 fn vocal_glow(t: f64) -> f64 {
-    (t / 0.15).min(1.0).min((1.0-t)/0.4).max(0.0)
+    (t / 0.2).min(1.0).min((1.0-t)/0.35).max(0.0)
 }
 
 #[test]
 fn glow_keys() {
-    for (t,v) in [(0.0,0.0),(0.15,1.0),(0.6,1.0),(1.0,0.0)] { assert!((vocal_glow(t)-v).abs()<1e-6) }
+    for (t,v) in [(0.0,0.0),(0.2,1.0),(0.65,1.0),(1.0,0.0)] { assert!((vocal_glow(t)-v).abs()<1e-6) }
 }
 
 fn vocal_pose(t: f64) -> (f64,f64) {
-    let scale = if t <= 0.7 { 0.95+0.09*t/0.7 } else { 1.04-0.04*(t-0.7)/0.3 };
-    let y = if t <= 0.9 { 0.01-(0.01+1.0/60.0)*t/0.9 } else { (t-1.0)/6.0 };
-    (scale,y)
+    let wave = (t.clamp(0.0,1.0) * std::f64::consts::PI).sin();
+    (1.0 + 0.05*wave, -0.018*wave)
 }
 
 #[test]
 fn vocal_peak() {
-    assert!((vocal_pose(0.7).0-1.04).abs()<1e-6);
-    assert_eq!(vocal_pose(1.0),(1.0,0.0));
+    assert!((vocal_pose(0.5).0-1.05).abs()<1e-6);
+    let (s,y) = vocal_pose(1.0);
+    assert!((s-1.0).abs()<1e-6 && y.abs()<1e-6);
 }
 
 #[test]
@@ -405,7 +399,7 @@ fn syllable_boundaries() {
     assert!(timed_words("<00:01>a<00:02>b<bad").is_empty());
 }
 
-// Spicy Lyrics ScrollToActiveLine.ts: Bloom timing, in Windows 100 ns units.
+// Line-advance scroll window timing, in Windows 100 ns units.
 fn scroll_window(rows: &[(i64,String)], head: usize) -> (i64,i64) {
     let duration = (bloom_scroll(rows,head)*1e7).round() as i64;
     let Some((at,_)) = rows.get(head) else { return (0,0) };
@@ -421,18 +415,10 @@ fn scroll_window(rows: &[(i64,String)], head: usize) -> (i64,i64) {
     (start,start.saturating_add(duration))
 }
 
-// BloomRenderer Mixed.css: solve the CSS timing function in time, not curve parameter.
+// Standard smoothstep curve for active-line scale transitions.
 fn bloom_scale_curve(fraction: f64) -> f64 {
-    let fraction = fraction.clamp(0.0,1.0);
-    if fraction == 0.0 || fraction == 1.0 { return fraction }
-    let (mut lo,mut hi)=(0.0,1.0);
-    for _ in 0..18 {
-        let t = (lo+hi)*0.5;
-        let x = 1.2*t*(1.0-t)*(1.0-t)+t*t*t;
-        if x < fraction { lo=t } else { hi=t }
-    }
-    let t = (lo+hi)*0.5;
-    0.3*t*(1.0-t)*(1.0-t)+3.0*t*t*(1.0-t)+t*t*t
+    let t = fraction.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }
 
 fn bloom_scale(rows: &[(i64,String)], index: usize, pos: i64) -> f64 {
@@ -455,7 +441,10 @@ fn bloom_scale_timing() {
     assert_eq!(bloom_scale(&v,1,39000000),1.0);
     assert_eq!(bloom_scale(&v,2,39000000),1.0);
     assert_eq!(bloom_scale(&v,2,64000000),0.98);
-    assert!((bloom_scale_curve(0.275)-0.5375).abs()<0.0001);
+    assert_eq!(bloom_scale_curve(0.0),0.0);
+    assert_eq!(bloom_scale_curve(0.5),0.5);
+    assert_eq!(bloom_scale_curve(1.0),1.0);
+    for i in 1..101 { assert!(bloom_scale_curve(i as f64/100.0)>=bloom_scale_curve((i-1) as f64/100.0)) }
 }
 
 // Wrap at syllable boundaries only when there is no intervening word break.
@@ -510,21 +499,21 @@ fn bloom_scroll(rows: &[(i64,String)], start: usize) -> f64 {
     let mut end = rows[previous].0;
     for (_,v) in &rows[previous..start] {
         let w = timed_words(v);
-        let Some((stamp,"")) = w.last().copied() else { return 0.48 };
+        let Some((stamp,"")) = w.last().copied() else { return 0.45 };
         end = end.max(stamp);
     }
     let gap = rows[start].0.saturating_sub(end) as f64/10000.0;
-    (480.0+270.0*((gap-200.0)/550.0).clamp(0.0,1.0)).round()/1000.0
+    (450.0+300.0*((gap-200.0)/550.0).clamp(0.0,1.0)).round()/1000.0
 }
 
 #[test]
 fn bloom_gap() {
     let v = lyric_lines("[00:01]<00:01>A<00:02>\n[00:01]<00:01>B<00:02.95>\n[00:03]<00:03>C<00:04>\n[00:05]D");
-    assert_eq!(bloom_scroll(&v,2),0.48);
+    assert_eq!(bloom_scroll(&v,2),0.45);
     assert_eq!(bloom_scroll(&v,3),0.75);
 }
 
-// Spicy Lyrics Mixed.css: inactive backing rows collapse and stop taking clicks.
+// Inactive backing rows collapse smoothly and stop accepting clicks.
 // A background voice belongs to the lead group, not to an opposite-aligned duet.
 fn backing_visibility(stamp: i64, stop: i64, pos: i64) -> (f64,f64) {
     let entered = pos.saturating_sub(stamp) as f64 / 1e7;
@@ -593,7 +582,7 @@ fn simultaneous_voices() {
     assert_eq!(voice_group(&v,3),2);
 }
 
-// Mixed.css .line.rtl: right origin and reversed sweep. Base direction follows
+// Right-to-left lines align right and sweep backward. Base direction follows
 // the first strong letter, ignoring timestamps, neutral punctuation and numbers.
 fn verse_rtl(s: &str) -> bool {
     for ch in s.chars() {
@@ -1565,7 +1554,7 @@ impl Scene {
                     if brightness <= 0.001 { continue }
                     let y = y - 21.0*(1.0-open);
                     let font = if bg { 35.0*(0.8+0.2*open) } else { 50.0 };
-                    let leading = font*1.181818;
+                    let leading = font*1.20;
                     let visual = if bg { rel-1.0 } else { rel };
                     let next_stop = self.lines.get(voice_group_end(&self.lines,i)).map_or(self.m.end,|n| n.0);
                     let stop = if bg { words.last().filter(|word|word.1.is_empty()).map_or(next_stop,|word|word.0.min(self.m.end)) } else { next_stop };
@@ -1632,7 +1621,7 @@ impl Scene {
                                 let end = words.get(j+1).map(|w| w.0).unwrap_or(stop);
                                 let f = ((pos - *stamp as f64)/(end-stamp).max(1) as f64).clamp(0.0,1.0);
                                 let (scale,lift) = vocal_pose(f);
-                                // LyricsAnimator.ts LetterScaleRange: emphasize sustained syllables.
+                                // Emphasize sustained syllables with a smooth per-letter wave.
                                 let letters = v.chars().count();
                                 if letters > 1 && letters <= 24 && end-stamp >= 8_000_000 && v.chars().all(|c| c.is_ascii() || ('À'..='ÿ').contains(&c)) {
                                     let natural = v.chars().map(|ch| measure(&ch.to_string()).map_or(0.0,|t|t.width)).sum::<f64>();
@@ -1640,11 +1629,12 @@ impl Scene {
                                     let mut cursor = x;
                                     for (idx,ch) in v.chars().enumerate() {
                                         let local = (f*letters as f64-idx as f64).clamp(0.0,1.0);
-                                        let bump = if local <= 0.7 { 0.95+0.225*local/0.7 } else { 1.175-0.175*(local-0.7)/0.3 };
+                                        let wave = (local * std::f64::consts::PI).sin();
+                                        let bump = 1.0 + 0.14 * wave;
                                         let label = ch.to_string();
                                         let width = measure(&label).map_or(0.0,|t|t.width);
                                         let glyph = g.words(&label,&self.face,font*bump,700,None,10000.0,1.0);
-                                        let offset = if local <= 0.9 { 0.01-(0.01+1.0/56.0)*local/0.9 } else { (local-1.0)/5.6 };
+                                        let offset = -0.025 * wave;
                                         let top = y + font*(0.8*(1.0-bump)+offset);
                                         let glow = vocal_glow(local);
                                         for d in [1.0,2.0,4.0] {
@@ -1677,11 +1667,11 @@ impl Scene {
                     }
                     let clean = if words.is_empty() { row.1.clone() } else { words.iter().map(|w| w.1).collect() };
 
-                    // Spicy Lyrics Mixed.css: 700 weight, 1.181818 line height, .497/.51 opacity.
+                    // Inactive line opacity scales smoothly away from the active row.
                     let fade = lyric_ease(progress);
                     let distance = (visual-f64::from(u8::from(paired))+self.scroll_rows*(1.0-fade)).abs();
-                    let opacity = if bg { 0.35 } else if rel < 0.0 { 0.497 } else { 0.51 };
-                    // Mixed.css .NotSung:hover / .Sung:hover: full opacity and no blur.
+                    let opacity = if bg { 0.34 } else if rel < 0.0 { 0.46 } else { 0.52 };
+                    // Hovered lines render at full opacity without blur.
                     let hovered = self.verse_hover == Some(i);
                     let alpha = if hovered { brightness } else { brightness*(opacity + (1.0-opacity)*(1.0-distance).max(0.0)) * (1.0-(distance/4.5).powi(2)).max(0.0) };
                     let text = g.words(&clean,&self.face,font*focus_scale,700,Some(leading*focus_scale),1120.0,2.0);
@@ -1958,7 +1948,7 @@ impl Scene {
         fit_verses(self.w,self.h,self.has_panel().then(||self.area()))
     }
 
-    // Mirrors Spicy Lyrics LinesEvListener, with the same offsets as the rendered texture.
+    // Hit-test pointer coordinates against rendered lyric bounds in texture space.
     fn verse_local(&self, (x,y): (f64,f64)) -> Option<(f64,f64)> {
         if !self.lyrics || !self.music() || self.lines.is_empty() || self.m.end <= 0 || !self.m.can_seek { return None }
         let (l,t,r,b) = self.area();

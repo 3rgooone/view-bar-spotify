@@ -237,7 +237,7 @@ impl Gfx {
         }
     }
 
-    // Spicy Lyrics LyricsAnimator.ts RefreshedSweep.FadeEm. Direct2D clamps
+    // Soft linear gradient sweep across each active syllable. Direct2D clamps
     // both ends of a linear brush, so the dim and lit regions cost one draw.
     pub fn lyric_sweep(&self, label: &Option<Text>, x: f64, y: f64, begin: f64, end: f64, amount: f64, em: f64, full: bool) {
         let Some(t) = label else { return };
@@ -281,7 +281,7 @@ impl Gfx {
 
 fn sweep_band(begin: f64, end: f64, amount: f64, em: f64) -> (f64,f64) {
     let dir = if end < begin { -1.0 } else { 1.0 };
-    let fade = dir*em.max(1.0)*0.882;
+    let fade = dir*em.max(1.0)*0.75;
     let a = begin-fade + (end-begin+fade)*amount.clamp(0.0,1.0);
     (a,a+fade)
 }
@@ -293,7 +293,7 @@ fn sweep_limits() {
         assert!((sweep_band(a,b,1.0,50.0).0-b).abs()<1e-8);
         let (l,r) = sweep_band(a,b,0.5,50.0);
         assert!(((l+r)*0.5-80.0).abs()<1e-8);
-        assert!(((l-r).abs()-44.1).abs()<1e-8);
+        assert!(((l-r).abs()-37.5).abs()<1e-8);
     }
 }
 

@@ -1,5 +1,6 @@
-//! Rust TTML reader for the Spicy Lyrics timing model. Windows XML handles
-//! namespace declarations, entity decoding and mixed content in document order.
+//! Rust TTML reader supporting syllable timing, multi-voice duets, and
+//! backing vocals. Windows XML handles namespace declarations, entity decoding
+//! and mixed content in document order.
 use windows::{
     Data::Xml::Dom::{IXmlNode, XmlDocument, XmlLoadSettings},
     core::*,
@@ -57,7 +58,7 @@ fn role(node: &IXmlNode) -> String {
     metadata(node, "role")
 }
 
-// Like Spicy Lyrics, a paragraph inherits its vocal agent from div/body.
+// A paragraph inherits its vocal agent from enclosing div/body elements.
 fn inherited_agent(node: &IXmlNode) -> String {
     let mut current = Some(node.clone());
     while let Some(n) = current {
@@ -176,7 +177,7 @@ fn visit(
                 }
                 let background = role.split_whitespace().any(|r| r == "x-bg");
                 // A background vocal has its own time window and can extend
-                // beyond the paragraph's lead vocal, as in Spicy Lyrics.
+                // beyond the paragraph's lead vocal.
                 let parent = if background && voice == 0 {
                     None
                 } else {
@@ -195,7 +196,7 @@ fn visit(
                     continue;
                 }
                 let index = if background && voice == 0 {
-                    // Each sibling x-bg is a separate vocal in Spicy Lyrics.
+                    // Each sibling x-bg span renders as its own backing vocal row.
                     if voices.len() >= 16 {
                         continue;
                     }
