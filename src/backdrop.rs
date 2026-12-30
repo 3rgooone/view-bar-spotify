@@ -173,6 +173,7 @@ fn live_wallpaper(desktop: HWND, wide: i32, high: i32) -> bool {
 /// (`CEF-OSC-WIDGET`), and stops at the first normal program window so the
 /// backdrop can never sit above an application.
 fn overlay_wallpaper(desktop: HWND, wide: i32, high: i32) -> Option<HWND> {
+    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
     unsafe {
         let mut shell_pid = 0;
         GetWindowThreadProcessId(desktop, Some(&mut shell_pid));
@@ -180,7 +181,13 @@ fn overlay_wallpaper(desktop: HWND, wide: i32, high: i32) -> Option<HWND> {
         let mut found = None;
         let mut h = GetWindow(desktop, GW_HWNDPREV).unwrap_or_default();
         while !h.is_invalid() {
-            if IsWindowVisible(h).as_bool() {
+            if IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() {
+                let mut cloaked = 0u32;
+                let _ = DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut cloaked as *mut _ as _, size_of::<u32>() as u32);
+                if cloaked != 0 {
+                    h = GetWindow(h, GW_HWNDPREV).unwrap_or_default();
+                    continue;
+                }
                 let mut pid = 0;
                 GetWindowThreadProcessId(h, Some(&mut pid));
                 let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
