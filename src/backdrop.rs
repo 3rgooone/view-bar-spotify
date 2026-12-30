@@ -22,6 +22,7 @@ struct Back {
     motion: Motion, design: Design, covered: bool, last: Instant, frames: u32, ticks: u32, wheel: i32, sync_wheel: i32,
     track: u32, title: String, since: Instant, down: (f64, f64), grab: (f64, f64), hit: Option<Do>, pressed: bool, dragging: bool, hand: bool,
     forced: Option<bool>, count: u32, counted: Instant, photo: Option<String>,
+    notice_pending: bool, hit_sig: u64,
 }
 
 thread_local!(static BACK: RefCell<Option<Back>> = const { RefCell::new(None) });
@@ -47,7 +48,9 @@ fn screen() -> (i32, i32) { unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMe
 fn frame_ms() -> u32 {
     use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
     let mut ps = SYSTEM_POWER_STATUS::default();
-    if unsafe { GetSystemPowerStatus(&mut ps) }.is_ok() && ps.ACLineStatus == 0 { 33 } else { 16 }
+    // A 10 ms timer paired with a 12 ms minimum interval in frame() avoids
+    // skipping Windows clock ticks and holds ~60 fps on AC power.
+    if unsafe { GetSystemPowerStatus(&mut ps) }.is_ok() && ps.ACLineStatus == 0 { 33 } else { 10 }
 }
 
 fn covers_primary(r: RECT, wide: i32, high: i32) -> bool {
@@ -101,8 +104,9 @@ fn live_wallpaper(desktop: HWND, wide: i32, high: i32) -> bool {
 /// Detects a top-level live wallpaper window sitting above `desktop` (e.g. Sucrose,
 /// Lively Wallpaper, or floating Wallpaper Engine renderers that do not attach inside
 /// WinRust's `rs-wpe-wall` container). Matches only full-primary, non-topmost
-/// `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE` windows from another process so normal apps
-/// and browsers are never treated as wallpapers.
+/// `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE` windows from another process, skips the
+/// NVIDIA overlay (`CEF-OSC-WIDGET`), and stops at the first normal program window
+/// so the backdrop can never sit above an application.
 fn overlay_wallpaper(desktop: HWND, wide: i32, high: i32) -> Option<HWND> {
     unsafe {
         let mut shell_pid = 0;
@@ -118,15 +122,26 @@ fn overlay_wallpaper(desktop: HWND, wide: i32, high: i32) -> Option<HWND> {
                 let is_wall_style = (ex & WS_EX_TOOLWINDOW.0) != 0
                     && (ex & WS_EX_NOACTIVATE.0) != 0
                     && (ex & WS_EX_TOPMOST.0) == 0;
-                if pid != 0 && pid != shell_pid && pid != ours && is_wall_style {
+                if pid != 0 && pid != shell_pid && pid != ours {
                     let mut class = [0u16; 80];
                     let n = GetClassNameW(h, &mut class).max(0) as usize;
                     let cls = String::from_utf16_lossy(&class[..n]);
-                    if !matches!(cls.as_str(), "ViewBarSpotifyFundo" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "topbar" | "topbar_second" | "Progman" | "WorkerW") {
-                        let mut r = RECT::default();
-                        if GetWindowRect(h, &mut r).is_ok() && covers_primary(r, wide, high) {
+                    let shell_class = matches!(cls.as_str(), "ViewBarSpotifyFundo" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "topbar" | "topbar_second" | "Progman" | "WorkerW" | "CEF-OSC-WIDGET");
+                    let mut r = RECT::default();
+                    let has_rect = GetWindowRect(h, &mut r).is_ok();
+                    if is_wall_style {
+                        if !shell_class && has_rect && covers_primary(r, wide, high) {
                             found = Some(h);
                         }
+                    } else if !shell_class
+                        && (ex & WS_EX_TOPMOST.0) == 0
+                        && (ex & WS_EX_TRANSPARENT.0) == 0
+                        && has_rect
+                        && r.right - r.left > 100
+                        && r.bottom - r.top > 100
+                        && GetWindowTextLengthW(h) > 0
+                    {
+                        break;
                     }
                 }
             }
@@ -177,10 +192,7 @@ pub fn run(pid: u32) -> Result<()> {
         let design = Design::load();
         scene.apply(&gpu, design.clone());
         scene.show_clock();
-        if settings::text("v2_notice").as_deref() != Some("1") {
-            settings::set("v2_notice", Some("1"));
-            scene.toast(t("New: Lyrics, Motion art & Tunnel (off). Enable in Customize. Lyrics/motion go online.", "Novo: Letras, Capa animada e Túnel (desligados). Ative em Personalizar. Usam serviços online.").into());
-        }
+        let notice_pending = settings::text("v2_notice").as_deref() != Some("1");
         let now = Instant::now();
         let mut b = Back {
             desktop, host, picture, mouse, parent: OpenProcess(PROCESS_SYNCHRONIZE, false, pid).unwrap_or_default(), pid,
@@ -191,7 +203,7 @@ pub fn run(pid: u32) -> Result<()> {
             #[cfg(debug_assertions)] test_cinema: None,
             cinema: false, icons_visible: false, hidden_icons: Default::default(), wallpaper_live: live_wallpaper(desktop, wide, high),
             overlay_wall: None, overlay_pic, overlay_mouse, overlay_target,
-            forced: None, count: 0, counted: now, photo: None,
+            forced: None, count: 0, counted: now, photo: None, notice_pending, hit_sig: 0,
         };
         b.place_picture();
         b.sync_overlay();
@@ -406,15 +418,53 @@ impl Back {
         let fullscreen = self.cinema && !self.icons_visible;
         let (l, t, r, b) = if fullscreen { (0.0,0.0,self.wide as f64,self.high as f64) } else { self.scene.hit_area() };
         let (x, y) = ((l as i32).max(0), (t as i32).max(0));
+        let (w, h) = ((r as i32).min(self.wide) - x, (b as i32).min(self.high) - y);
         let show = fullscreen || self.scene.has_panel();
         let flags = SWP_NOACTIVATE | if show { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW };
+        let rects = if fullscreen { vec![] } else { self.scene.hit_rects() };
+        let mut sig = 0xcbf29ce484222325u64;
+        for &(rl, rt, rr, rb) in &rects {
+            for v in [rl as i32, rt as i32, rr as i32, rb as i32] {
+                sig ^= v as u64;
+                sig = sig.wrapping_mul(0x100000001b3);
+            }
+        }
+        self.hit_sig = sig ^ (fullscreen as u64);
         unsafe {
-            if self.overlay_wall.is_some() {
+            let active = if self.overlay_wall.is_some() {
                 let _ = ShowWindow(self.mouse, SW_HIDE);
-                let _ = SetWindowPos(self.overlay_mouse, None, x, y, (r as i32).min(self.wide) - x, (b as i32).min(self.high) - y, flags | SWP_NOZORDER | SWP_NOOWNERZORDER);
+                let _ = SetWindowPos(self.overlay_mouse, None, x, y, w.max(0), h.max(0), flags | SWP_NOZORDER | SWP_NOOWNERZORDER);
+                self.overlay_mouse
             } else {
                 let _ = ShowWindow(self.overlay_mouse, SW_HIDE);
-                let _ = SetWindowPos(self.mouse, Some(HWND_TOP), self.origin.x + x, self.origin.y + y, (r as i32).min(self.wide) - x, (b as i32).min(self.high) - y, flags);
+                let _ = SetWindowPos(self.mouse, Some(HWND_TOP), self.origin.x + x, self.origin.y + y, w.max(0), h.max(0), flags);
+                self.mouse
+            };
+            if fullscreen || rects.len() <= 1 || w <= 0 || h <= 0 {
+                let _ = SetWindowRgn(active, None, false);
+            } else {
+                let mut combined = HRGN::default();
+                for &(rl, rt, rr, rb) in &rects {
+                    let (a, b, c, d) = ((rl as i32 - x).clamp(0, w), (rt as i32 - y).clamp(0, h), (rr as i32 - x).clamp(0, w), (rb as i32 - y).clamp(0, h));
+                    if c > a && d > b {
+                        let part = CreateRectRgn(a, b, c, d);
+                        if !part.is_invalid() {
+                            if combined.is_invalid() {
+                                combined = part;
+                            } else {
+                                let _ = CombineRgn(Some(combined), Some(combined), Some(part), RGN_OR);
+                                let _ = DeleteObject(part.into());
+                            }
+                        }
+                    }
+                }
+                if !combined.is_invalid() {
+                    if SetWindowRgn(active, Some(combined), false) == 0 {
+                        let _ = DeleteObject(combined.into());
+                    }
+                } else {
+                    let _ = SetWindowRgn(active, None, false);
+                }
             }
         }
         self.corner = (x, y);
@@ -450,7 +500,9 @@ impl Back {
     // ---------- quadros ----------
 
     fn frame(&mut self) {
-        let dt = self.last.elapsed().as_secs_f64().min(0.1);
+        let elapsed = self.last.elapsed();
+        if frame_ms() <= 10 && elapsed < Duration::from_millis(12) { return }
+        let dt = elapsed.as_secs_f64().min(0.1);
         self.last = Instant::now();
         self.frames += 1;
         // a janela Personalizar mostra a mudanca enquanto arrasta
@@ -515,16 +567,33 @@ impl Back {
         let playing = media::snap().playing;
         self.pulse.run(!covered && self.scene.has_fx() && playing && self.motion != Motion::Still); // sem musica, ninguem le o som
         if covered { return }
+        if self.notice_pending && self.scene.has_panel() {
+            self.notice_pending = false;
+            settings::set("v2_notice", Some("1"));
+            self.scene.toast_many(vec![
+                t("New: Lyrics, Motion, Tunnel", "Novo: Letras, Capa, Túnel").into(),
+                t("Off by default in Customize", "Desligados em Personalizar").into(),
+                t("Lyrics & motion go online", "Letras e capa usam internet").into(),
+            ]);
+        }
         self.motion = Motion::load();
         self.show_clip();
         self.scene.show_time();
         if !self.pressed && !(self.cinema && !self.icons_visible) {
+            let rects = self.scene.hit_rects();
+            let mut sig = 0xcbf29ce484222325u64;
+            for &(rl, rt, rr, rb) in &rects {
+                for v in [rl as i32, rt as i32, rr as i32, rb as i32] {
+                    sig ^= v as u64;
+                    sig = sig.wrapping_mul(0x100000001b3);
+                }
+            }
             let (l, t, r, b) = self.scene.hit_area();
             let (nx, ny) = ((l as i32).max(0), (t as i32).max(0));
             let (nw, nh) = ((r as i32).min(self.wide) - nx, (b as i32).min(self.high) - ny);
             let mut wr = RECT::default();
             let active = self.active_mouse();
-            if unsafe { GetWindowRect(active, &mut wr) }.is_ok()
+            if sig != self.hit_sig || unsafe { GetWindowRect(active, &mut wr) }.is_ok()
                 && (((wr.right - wr.left) - nw).abs() > 8 || ((wr.bottom - wr.top) - nh).abs() > 8
                     || (nx - self.corner.0).abs() > 8 || (ny - self.corner.1).abs() > 8)
             {

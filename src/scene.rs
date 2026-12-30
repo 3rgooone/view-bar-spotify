@@ -797,8 +797,8 @@ fn lyric_panel_exclusion() {
 pub struct Scene {
     art_rx: Option<Receiver<Option<Pic>>>, online_pic: Option<Pic>, art_asked: bool,
     verse_candidates: Vec<VerseCandidate>, verse_selected: Option<usize>, verse_duration: i64, backing: Vec<bool>, opposite: Vec<bool>, fetch: Option<Receiver<VerseCandidate>>, requested: bool, verse: Option<Sprite>, verse_hover: Option<usize>, verse_hover_boxes: Vec<(f64,f64,f64,f64,usize)>, verse_hits: Vec<(f64,f64,f64,f64,i64)>, verse_heights: Vec<Option<f64>>, advance_ms: i32, scroll_head: usize, scroll_rows: f64, shift: f64, word_tick: i64,
-    motion_start: Option<Instant>, pub animate: bool, pub motion_player: crate::clip::Clip, motion_rx: Option<Receiver<crate::clip::MotionEvent>>, motion_failed: bool,
-    lyrics: bool, lines: Vec<(i64,String)>, line: usize,
+    motion_start: Option<Instant>, pub animate: bool, motion_cfg: bool, pub motion_player: crate::clip::Clip, motion_rx: Option<Receiver<crate::clip::MotionEvent>>, motion_failed: bool,
+    lyrics: bool, lyrics_cfg: bool, lines: Vec<(i64,String)>, line: usize,
     w: f64, h: f64, k: f64, p: f64, n: f64, pub middle: bool,
     o: Option<Design>, m: Arc<Snap>, shapes: Shapes, face: String,
     c: Colors, from: Rgb, to: Rgb, to_secondary: Option<Rgb>, fade: f64, dirty: Dirty,
@@ -806,7 +806,7 @@ pub struct Scene {
     image: Option<(Tex, f64, f64, f64, f64)>, solid: Rgb, mode: Mode,
     word: Option<Tex>, look: usize, art: u32, arts: (Sender<(u32, usize, Pic)>, Receiver<(u32, usize, Pic)>), making: Option<String>, busy: bool,
     faces: [Option<Tex>; 2], track: String, shown: u32, seen: bool,
-    time: [String; 2], clock_text: [String; 2], done: f64, toast: Option<(String, Instant)>, state: String,
+    time: [String; 2], clock_text: [String; 2], done: f64, toast: Option<(String, Instant)>, toast_queue: std::collections::VecDeque<String>, state: String,
     hero_at: (f64, f64), pub centre: (f64, f64), hot: Hit,
     x: f64, y: f64, t: f64, live: f64, spin: f64, spin_to: f64, amp: f64, veil: f64, pulse: f64, age: f64, turn: f64, force: f64, last: Vec<f32>,
     orbit: f64, tilt: (f64, f64), float: f64, lift: (f64, f64),
@@ -827,15 +827,17 @@ impl Scene {
         // fumaca nao tem detalhe fino: desenhada menor e esticada, custa bem menos
         let cut = 0.6 / k.max(1.0);
         let low = gpu.target((w * cut) as u32, (h * cut) as u32, false)?;
+        let init_motion = crate::settings::text("art_motion").as_deref() == Some("sim");
+        let init_lyrics = crate::settings::text("lyrics").as_deref() == Some("sim");
         Ok(Scene {
             art_rx: None, online_pic: None, art_asked: false,
-            verse_candidates: vec![], verse_selected: None, verse_duration: -1, backing: vec![], opposite: vec![], fetch: None, requested: false, verse: None, verse_hover: None, verse_hover_boxes: vec![], verse_hits: vec![], verse_heights: vec![], advance_ms: 0, scroll_head: 0, scroll_rows: 1.0, shift: 0.0, word_tick: -1, motion_start: None, motion_player: Default::default(), motion_rx: None, motion_failed: false, animate: crate::settings::text("art_motion").as_deref() == Some("sim"),
-            lyrics: crate::settings::text("lyrics").as_deref() == Some("sim"), lines: vec![], line: 0,
+            verse_candidates: vec![], verse_selected: None, verse_duration: -1, backing: vec![], opposite: vec![], fetch: None, requested: false, verse: None, verse_hover: None, verse_hover_boxes: vec![], verse_hits: vec![], verse_heights: vec![], advance_ms: 0, scroll_head: 0, scroll_rows: 1.0, shift: 0.0, word_tick: -1, motion_start: None, motion_player: Default::default(), motion_rx: None, motion_failed: false, animate: init_motion, motion_cfg: init_motion,
+            lyrics: init_lyrics, lyrics_cfg: init_lyrics, lines: vec![], line: 0,
             w, h, k, p: k, n: k, middle: true, o: None, m: Default::default(), shapes, face: gpu.g.font(&["Segoe UI Variable Display".into(), "Segoe UI".into()]),
             c: Colors::of(PURPLE), from: PURPLE, to: PURPLE, to_secondary: None, fade: 1.0, dirty: Dirty::default(),
             panel: None, land: vec![], sky: None, low, orb: None, ring: None, clock: None, image: None, solid: BLACK, mode: Mode::Smoke,
             word: None, look: 0, art: 0, arts: channel(), making: None, busy: false, faces: [None, None], track: "?".into(), shown: u32::MAX, seen: false,
-            time: Default::default(), clock_text: Default::default(), done: 0.0, toast: None, state: String::new(), hero_at: (0.0, 0.0), centre: (w / 2.0, h / 2.0), hot: Hit::None,
+            time: Default::default(), clock_text: Default::default(), done: 0.0, toast: None, toast_queue: Default::default(), state: String::new(), hero_at: (0.0, 0.0), centre: (w / 2.0, h / 2.0), hot: Hit::None,
             x: 0.0, y: 0.0, t: 0.0, live: 0.0, spin: 0.0, spin_to: 0.0, amp: 0.0, veil: 0.0, pulse: 0.0, age: 9.0, turn: 34.0, force: 1.0, last: vec![], orbit: 0.0, tilt: (0.0, 0.0), float: 0.0, lift: (0.0, 0.0),
         })
     }
@@ -850,18 +852,34 @@ impl Scene {
         (self.centre.0 - x, self.centre.1 - y, self.centre.0 + x, self.centre.1 + y)
     }
 
-    /// Union of the player card and visible lyrics hit boxes in screen pixels
-    /// so clicking lyrics works even when no fullscreen music video is active.
-    pub fn hit_area(&self) -> (f64, f64, f64, f64) {
-        let (mut l, mut t, mut r, mut b) = self.area();
+    /// Separate screen-pixel hit rectangles for the player card and visible
+    /// lyric lines so desktop icons in the gap between them stay clickable.
+    pub fn hit_rects(&self) -> Vec<(f64, f64, f64, f64)> {
+        let mut rects = vec![];
+        if self.has_panel() {
+            rects.push(self.area());
+        }
         if self.lyrics && self.m.spotify() && !self.lines.is_empty() {
             let (ox, oy, k) = self.verse_rect();
+            let pad = 6.0;
             for &(x, y, w, h, _) in &self.verse_hits {
-                l = l.min(ox + x * k);
-                t = t.min(oy + y * k);
-                r = r.max(ox + (x + w) * k);
-                b = b.max(oy + (y + h) * k);
+                if w > 0.0 && h > 0.0 {
+                    rects.push((ox + x * k - pad, oy + y * k - pad, ox + (x + w) * k + pad, oy + (y + h) * k + pad));
+                }
             }
+        }
+        rects
+    }
+
+    /// Bounding union of the player card and visible lyrics hit boxes in screen pixels.
+    pub fn hit_area(&self) -> (f64, f64, f64, f64) {
+        let rects = self.hit_rects();
+        let Some(&(mut l, mut t, mut r, mut b)) = rects.first() else { return self.area() };
+        for &(rl, rt, rr, rb) in &rects[1..] {
+            l = l.min(rl);
+            t = t.min(rt);
+            r = r.max(rr);
+            b = b.max(rb);
         }
         (l, t, r, b)
     }
@@ -1080,7 +1098,8 @@ impl Scene {
 
     fn paint_text(&self, gpu: &Gpu, p: &Panel) {
         gpu.paint(&p.text, |g| {
-            let state = g.words(&self.state, &self.face, 21.0, 400, None, 418.0, 1.0);
+            // Keep state/toast text clear of the lyrics toggle icon at PAD + 385.
+            let state = g.words(&self.state, &self.face, 21.0, 400, None, 356.0, 1.0);
             let title = g.words(&self.m.title, &self.face, 44.0, 600, None, 440.0, 1.0);
             let artist = g.words(&self.m.artist, &self.face, 25.0, 400, None, 440.0, 1.0);
             let high = |t: &Option<Text>, n: f64| t.as_ref().map_or(n, |t| t.height());
@@ -1225,12 +1244,24 @@ impl Scene {
     }
 
     fn show_state(&mut self) {
-        if self.toast.as_ref().is_some_and(|t| t.1 <= Instant::now()) { self.toast = None }
+        if self.toast.as_ref().is_some_and(|t| t.1 <= Instant::now()) {
+            self.toast = self.toast_queue.pop_front().map(|text| (text, Instant::now() + Duration::from_millis(3000)));
+        }
         let s = self.toast.as_ref().map_or_else(|| if self.m.playing { t("Now playing", "Tocando agora") } else { t("Paused", "Em pausa") }.into(), |t| t.0.clone());
         if s != self.state { self.state = s; self.dirty.text = true }
     }
 
-    pub fn toast(&mut self, text: String) { self.toast = Some((text, Instant::now() + Duration::from_millis(1500))); self.show_state() }
+    pub fn toast(&mut self, text: String) {
+        self.toast_queue.clear();
+        self.toast = Some((text, Instant::now() + Duration::from_millis(1500)));
+        self.show_state();
+    }
+
+    pub fn toast_many(&mut self, items: Vec<String>) {
+        self.toast_queue = items.into();
+        self.toast = self.toast_queue.pop_front().map(|text| (text, Instant::now() + Duration::from_millis(3000)));
+        self.show_state();
+    }
 
     fn verse_position(&self) -> i64 {
         lyric_position((self.m.part()*self.m.end as f64) as i64,self.m.end,self.advance_ms)
@@ -1247,15 +1278,22 @@ impl Scene {
 
     pub fn show_time(&mut self) {
         let want_lyrics = crate::settings::text("lyrics").as_deref() == Some("sim");
-        if want_lyrics != self.lyrics {
-            self.lyrics = want_lyrics;
-            if self.lyrics && self.lines.is_empty() && self.fetch.is_none() { self.requested = false }
-            self.dirty.any = true;
+        if want_lyrics != self.lyrics_cfg {
+            self.lyrics_cfg = want_lyrics;
+            if want_lyrics != self.lyrics {
+                self.lyrics = want_lyrics;
+                if self.lyrics && self.lines.is_empty() && self.fetch.is_none() { self.requested = false }
+                self.dirty.text = true;
+                self.dirty.any = true;
+            }
         }
         let want_motion = crate::settings::text("art_motion").as_deref() == Some("sim");
-        if want_motion != self.animate {
-            self.animate = want_motion;
-            self.dirty.any = true;
+        if want_motion != self.motion_cfg {
+            self.motion_cfg = want_motion;
+            if want_motion != self.animate {
+                self.animate = want_motion;
+                self.dirty.any = true;
+            }
         }
         let part = self.m.part();
         let pos = self.verse_position();
@@ -1416,8 +1454,25 @@ impl Scene {
         quad([p(x, y), p(x + w, y), p(x + w, y + h), p(x, y + h)], [1.0, 1.0])
     }
 
+    fn stop_motion(&mut self, gpu: &Gpu) {
+        self.motion_rx = None;
+        self.motion_start = None;
+        self.motion_player.show(gpu, None);
+        self.art_rx = None;
+        self.art_asked = false;
+        self.online_pic = None;
+        let f = (self.spin_to / 180.0).round() as usize % 2;
+        self.faces[f] = self.m.cover.as_ref().and_then(|c| gpu.picture(c).ok());
+        self.recolor(false);
+        if self.o().scenery == Scenery::Cover { self.scenery(gpu) }
+        self.dirty.any = true;
+    }
+
     /// false quando nada mudou desde o ultimo quadro: nada a mostrar.
     pub fn draw(&mut self, gpu: &Gpu, cover: Cover, _background_video: Option<&Tex>, clip_new: bool) -> Result<bool> {
+        if !self.animate && (self.motion_player.loading_or_playing() || self.motion_rx.is_some() || self.art_rx.is_some() || self.online_pic.is_some()) {
+            self.stop_motion(gpu);
+        }
         let covers = match &cover { Cover::None => 0.0, Cover::Clip(_, a) => 1.0 + a, Cover::Behind => 3.0, Cover::Wallpaper => 4.0 };
         if self.animate && self.has_panel() && !self.art_asked && self.m.spotify() && !self.m.album_by().is_empty() && !self.m.title.is_empty() {
             let (tx,rx) = channel();
@@ -1894,22 +1949,16 @@ impl Scene {
         let (a,b) = self.spot(X + 407.0, 58.0, 52.0);
         if (x-u).abs() < 130.0*self.p && (y-v).abs() < 132.0*self.p {
             self.animate = !self.animate;
+            self.motion_cfg = self.animate;
             if !self.animate {
-                self.motion_rx = None;
-                self.motion_start = None; self.motion_player.show(gpu,None);
-                self.art_rx = None;
-                self.art_asked = false;
-                self.online_pic = None;
-                let f = (self.spin_to / 180.0).round() as usize % 2;
-                self.faces[f] = self.m.cover.as_ref().and_then(|c| gpu.picture(c).ok());
-                self.recolor(false);
-                if self.o().scenery == Scenery::Cover { self.scenery(gpu) }
+                self.stop_motion(gpu);
             }
             self.dirty.any = true;
             crate::settings::set("art_motion", Some(if self.animate { "sim" } else { "nao" }));
             self.toast(if self.animate { "Motion artwork · searching".into() } else { "Motion artwork OFF".into() });
         } else if (x-a).abs() < 23.0*self.p && (y-b).abs() < 30.0*self.p {
             self.lyrics = !self.lyrics;
+            self.lyrics_cfg = self.lyrics;
             if self.lines.is_empty() && self.fetch.is_none() { self.requested = false }
             crate::settings::set("lyrics", Some(if self.lyrics { "sim" } else { "nao" }));
             self.dirty.text = true;
@@ -2288,8 +2337,12 @@ fn hit_area_includes_visible_lyrics() -> Result<()> {
     assert!(union.1 <= base.1.min(oy + 200.0 * k) + 0.01);
     assert!(union.2 >= base.2.max(ox + 600.0 * k) - 0.01);
     assert!(union.3 >= base.3.max(oy + 260.0 * k) - 0.01);
+    let rects = scene.hit_rects();
+    assert_eq!(rects.len(), 2, "card and lyric line must stay separate hit rects");
+    assert_eq!(rects[0], base);
     scene.lyrics = false;
     assert_eq!(scene.hit_area(), base);
+    assert_eq!(scene.hit_rects(), vec![base]);
     Ok(())
 }
 

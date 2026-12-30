@@ -31,7 +31,7 @@ pub struct Snap {
 impl Snap {
     #[cfg(test)]
     pub(crate) fn visual_fixture(ticks: i64) -> Self {
-        Self { id: Some("Test".into()), title: "Test".into(), artist: "Test".into(), end: 100_000_000, can_seek: true, position: ticks, ..Default::default() }
+        Self { id: Some("Spotify.exe".into()), title: "Test".into(), artist: "Test".into(), end: 100_000_000, can_seek: true, position: ticks, ..Default::default() }
     }
 
     // Album credits are often different from the current track's featured artists.
