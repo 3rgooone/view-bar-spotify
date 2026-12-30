@@ -114,7 +114,42 @@ impl Pic {
             for (i, v) in [1.0, r, g, b].into_iter().enumerate() { bins[k][i] += v * weight }
         }
         let b = bins.iter().fold(bins[0], |a, b| if b[0] > a[0] { *b } else { a });
-        (b[0] >= (s.w * s.h) as f64 * 0.02).then(|| Rgb((b[1] / b[0]).round() as u8, (b[2] / b[0]).round() as u8, (b[3] / b[0]).round() as u8))
+        if b[0] < (s.w * s.h) as f64 * 0.02 && !s.px.is_empty() {
+            let avg = |i: usize| (s.px.chunks_exact(4).map(|p| p[i] as usize).sum::<usize>() / (s.px.len() / 4)) as u8;
+            return Some(Rgb(avg(2), avg(1), avg(0)))
+        }
+        (b[0] > 0.0).then(|| Rgb((b[1] / b[0]).round() as u8, (b[2] / b[0]).round() as u8, (b[3] / b[0]).round() as u8))
+    }
+
+    /// Primary dominant color plus an optional distinct secondary accent from the cover.
+    pub fn palette(&self) -> Option<(Rgb, Option<Rgb>)> {
+        let s = self.small(40);
+        let mut bins = [[0f64; 4]; 24];
+        for p in s.px.chunks_exact(4) {
+            let (b, g, r) = (p[0] as f64, p[1] as f64, p[2] as f64);
+            let (max, min) = (r.max(g).max(b), r.min(g).min(b));
+            let d = max - min;
+            if max < 40.0 || d / max < 0.25 { continue }
+            let hue = if max == r { ((g - b) / d + 6.0) % 6.0 } else if max == g { (b - r) / d + 2.0 } else { (r - g) / d + 4.0 };
+            let k = (hue * 4.0) as usize % 24;
+            let weight = d / max * max / 255.0;
+            for (i, v) in [1.0, r, g, b].into_iter().enumerate() { bins[k][i] += v * weight }
+        }
+        let best_i = bins.iter().enumerate().max_by(|a, b| a.1[0].total_cmp(&b.1[0]))?.0;
+        let primary_bin = bins[best_i];
+        if primary_bin[0] < (s.w * s.h) as f64 * 0.02 || primary_bin[0] <= 0.0 {
+            return self.vivid().map(|v| (v, None));
+        }
+        let primary = Rgb((primary_bin[1] / primary_bin[0]).round() as u8, (primary_bin[2] / primary_bin[0]).round() as u8, (primary_bin[3] / primary_bin[0]).round() as u8);
+        let secondary = bins.iter().enumerate()
+            .filter(|(i, _)| {
+                let d = (*i as isize - best_i as isize).unsigned_abs();
+                d.min(24 - d) >= 3
+            })
+            .max_by(|a, b| a.1[0].total_cmp(&b.1[0]))
+            .filter(|(_, b)| b[0] >= primary_bin[0] * 0.18 && b[0] > 0.0)
+            .map(|(_, b)| Rgb((b[1] / b[0]).round() as u8, (b[2] / b[0]).round() as u8, (b[3] / b[0]).round() as u8));
+        Some((primary, secondary))
     }
 }
 
@@ -132,6 +167,7 @@ pub fn readable(mut c: Rgb, bg: Rgb) -> Rgb {
 }
 
 /// Anel arco-iris do estilo Glass, pintado pixel a pixel.
+#[allow(dead_code)]
 pub fn ring(n: usize) -> Pic {
     let mut px = vec![0; n * n * 4];
     let c = (n - 1) as f64 / 2.0;
@@ -158,9 +194,17 @@ mod tests {
     #[test]
     fn colors() {
         assert_eq!(flat(20, 40, 200).vivid(), Some(Rgb(200, 40, 20)));
-        assert_eq!(flat(120, 120, 120).vivid(), None);
+        assert_eq!(flat(120, 120, 120).vivid(), Some(Rgb(120, 120, 120)));
         assert!(light(readable(Rgb(30, 0, 60), Rgb(0, 0, 0))) >= 0.45);
         let s = flat(1, 2, 3).small(24);
         assert_eq!((s.w, s.h, &s.px[..4]), (24, 24, &[1u8, 2, 3, 255][..]));
+        // Two-tone image extracts both primary and distinct secondary color.
+        let mut two = vec![0u8; 80 * 60 * 4];
+        for (idx, p) in two.chunks_exact_mut(4).enumerate() {
+            let (b, g, r) = if idx < 80 * 40 { (20, 200, 30) } else { (220, 40, 30) };
+            p.copy_from_slice(&[b, g, r, 255]);
+        }
+        let pal = Pic { w: 80, h: 60, px: two }.palette().expect("two-tone palette");
+        assert!(pal.1.is_some(), "expected distinct secondary color");
     }
 }

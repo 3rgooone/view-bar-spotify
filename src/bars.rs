@@ -5,7 +5,7 @@ use windows::{Win32::{Foundation::*, Graphics::Gdi::*, System::Threading::*, UI:
 /// para um programa em tela cheia e volta: no caminho ela e usable, mas nao home. A do Windows nao sai: nela, um
 /// programa em tela cheia no monitor tira o usable.
 #[derive(Clone, Copy)]
-pub struct Bar { pub index: usize, pub hwnd: HWND, pub rect: RECT, pub tray: i32, pub scale: f64, pub top: bool, pub usable: bool, pub home: bool }
+pub struct Bar { pub index: usize, pub hwnd: HWND, pub rect: RECT, pub monitor: RECT, pub tray: i32, pub scale: f64, pub top: bool, pub usable: bool, pub home: bool }
 
 fn find(class: PCWSTR) -> Option<HWND> { unsafe { FindWindowW(class, None).ok() } }
 fn rect(h: HWND) -> Option<RECT> { let mut r = RECT::default(); unsafe { GetWindowRect(h, &mut r).ok()? }; Some(r) }
@@ -46,7 +46,7 @@ pub fn get(index: usize) -> Option<Bar> {
     let home = r.top >= m.top - 2 && r.bottom <= m.bottom + 2;
     let part = r.bottom > m.top && r.top < m.bottom;
     let usable = unsafe { IsWindowVisible(hwnd).as_bool() } && part && r.right - r.left > r.bottom - r.top && (winrust() || home && !fullscreen(mon, m));
-    Some(Bar { index, hwnd, rect: r, tray, scale, top: r.top + r.bottom < m.top + m.bottom, usable, home })
+    Some(Bar { index, hwnd, rect: r, monitor: m, tray, scale, top: r.top + r.bottom < m.top + m.bottom, usable, home })
 }
 
 fn fullscreen(mon: HMONITOR, m: RECT) -> bool {

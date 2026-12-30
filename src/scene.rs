@@ -40,19 +40,21 @@ fn opposite(c: Rgb) -> Rgb {
     let (r, g, b) = (c.0 as f64, c.1 as f64, c.2 as f64);
     let (max, min) = (r.max(g).max(b), r.min(g).min(b));
     let d = max - min;
+    if d < 14.0 { return mix(c, WHITE, 0.32) }
     let h = if d == 0.0 { 0.0 } else if max == r { ((g - b) / d + 6.0) % 6.0 } else if max == g { (b - r) / d + 2.0 } else { (r - g) / d + 4.0 };
-    let h = (h + 2.6) % 6.0;
-    let f = |n: f64| { let k = (n + h) % 6.0; (255.0 * (1.0 - 0.86 * k.min(4.0 - k).min(1.0).max(0.0))) as u8 };
-    Rgb(f(5.0), f(3.0), f(1.0))
+    let h = (h + 0.55) % 6.0;
+    let f = |n: f64| { let k = (n + h) % 6.0; (255.0 * (1.0 - 0.72 * k.min(4.0 - k).min(1.0).max(0.0))) as u8 };
+    mix(c, Rgb(f(5.0), f(3.0), f(1.0)), 0.55)
 }
 
 #[derive(Clone, Copy, Default)]
 struct Colors { a: Rgb, m: Rgb, d: Rgb, edge: Rgb, hill: Rgb, warm: Rgb }
 impl Colors {
     /// A partir de uma so: viva, media e escura.
-    fn of(a: Rgb) -> Colors {
-        let (m, d) = (mix(a, Rgb(8, 6, 20), 0.58), mix(a, Rgb(6, 5, 14), 0.91));
-        Colors { a, m, d, edge: mix(a, WHITE, 0.35), hill: mix(d, m, 0.45), warm: opposite(a) }
+    fn of(a: Rgb) -> Colors { Self::of_with(a, None) }
+    fn of_with(a: Rgb, secondary: Option<Rgb>) -> Colors {
+        let (m, d) = (mix(a, Rgb(10, 10, 10), 0.58), mix(a, Rgb(6, 6, 6), 0.91));
+        Colors { a, m, d, edge: mix(a, WHITE, 0.35), hill: mix(d, m, 0.45), warm: secondary.unwrap_or_else(|| opposite(a)) }
     }
 }
 
@@ -66,12 +68,740 @@ struct Panel { shadow: Sprite, back: Sprite, glass: Sprite, text: Sprite, seek: 
 struct Dirty { colors: bool, text: bool, seek: bool, bar: bool, clock: bool, any: bool }
 
 /// O que cobre o fundo: nada, uma previa desenhada na cena ou o video do Spotify atras dela.
-pub enum Cover<'a> { None, Clip(&'a Tex, f64), Behind }
+pub enum Cover<'a> { None, Clip(&'a Tex, f64), Behind, Wallpaper }
+
+type Rows = Vec<(i64,String)>;
+
+fn verse_score(rows: &Rows, seconds: f64, delta: f64, backing: &[bool]) -> Option<f64> {
+    if rows.len()<2 || rows.len()>4000 || rows.windows(2).any(|p| p[0].0 > p[1].0)
+        || rows.windows(17).any(|p| p[0].0==p[16].0) || !delta.is_finite() || delta > 4.0 { return None }
+    let duration = if seconds>0.0 { (seconds*1e7) as i64 } else { i64::MAX };
+    if rows.last()?.0 > duration.saturating_add(10_000_000) { return None }
+    let mut voiced = 0usize;
+    let mut exact = 0usize;
+    for (i,(start,s)) in rows.iter().enumerate() {
+        if s.trim().is_empty() { continue }
+        voiced+=1;
+        let parts = timed_words(s);
+        let next = rows.get(voice_group_end(rows,i)).map_or(duration,|v| v.0);
+        let end = if backing.get(i).copied().unwrap_or(false) { duration } else { next };
+        if parts.iter().filter(|v| !v.1.trim().is_empty()).count() >= 2 &&
+            parts[0].0 >= *start && parts[0].0 <= next && parts.last()?.0 <= end { exact+=1 }
+    }
+    if voiced == 0 { return None }
+    let word_tier = if exact > 0 { 1000.0 } else { 0.0 };
+    Some(word_tier + 400.0*exact as f64/voiced as f64 + voiced.min(60) as f64 - delta*20.0)
+}
+
+#[test]
+fn choose_synced_voices() {
+    let v = lyric_lines("[00:01]<00:01>A<00:02>B<00:03>\n[00:01]C\n[00:04]D");
+    let plain = lyric_lines("[00:01]A\n[00:02]B\n[00:03]C");
+    assert!(verse_score(&v,5.0,0.0,&[])>verse_score(&plain,5.0,0.0,&[]));
+    assert!(verse_score(&v,5.0,5.0,&[]).is_none());
+    assert!(verse_score(&v,1.0,0.0,&[]).is_none());
+}
+
+fn remote_ttml(template: &str, title: &str, artist: &str, album: &str, seconds: f64) -> Result<crate::ttml::Vocals> {
+    use windows::{Foundation::Uri, Web::Http::HttpClient};
+    if !template.starts_with("https://") || !template.contains("{title}") || !template.contains("{artist}") { return Ok(Default::default()) }
+    let encode = |v:&str| Uri::EscapeComponent(&HSTRING::from(v)).map(|v|v.to_string_lossy());
+    let url = template.replace("{title}",&encode(title)?).replace("{artist}",&encode(artist)?)
+        .replace("{album}",&encode(album)?).replace("{duration}",&seconds.round().to_string());
+    let uri = Uri::CreateUri(&HSTRING::from(url))?;
+    if !uri.UserName()?.is_empty() || !uri.Password()?.is_empty() { return Ok(Default::default()) }
+    let data = HttpClient::new()?.GetStringAsync(&uri)?.join()?;
+    crate::ttml::voices(&data.to_string_lossy())
+}
+
+#[derive(Clone,Debug)]
+struct VerseCandidate {
+    vocals: crate::ttml::Vocals,
+    duration: f64,
+    album_fit: i8,
+}
+
+impl From<Rows> for VerseCandidate {
+    fn from(rows: Rows) -> Self { Self { vocals:rows.into(), duration:0.0, album_fit:0 } }
+}
+
+impl VerseCandidate {
+    fn rank(&self, seconds: f64) -> Option<f64> {
+        let delta = if self.duration>0.0 && seconds>0.0 { (self.duration-seconds).abs() } else { 0.0 };
+        let rank = verse_score(&self.vocals.rows,seconds,delta,&self.vocals.backing)?;
+        Some(rank + 15.0*self.album_fit as f64)
+    }
+}
+
+fn choose_verse<'a>(candidates: &'a [VerseCandidate],duration:f64) -> Option<(usize,f64)> {
+    let mut best = None;
+    for (i,candidate) in candidates.iter().enumerate() {
+        let Some(rank) = candidate.rank(duration) else { continue };
+        if best.is_none_or(|(_,s)| rank>s) { best=Some((i,rank)) }
+    }
+    best
+}
+
+#[test]
+fn choose_recording_after_metadata_arrives() {
+    let mut long: VerseCandidate = lyric_lines("[00:01]X\n[00:04]Y").into();
+    long.duration=105.0;
+    let mut other = long.clone();
+    other.duration=100.0;
+    let mut exact=other.clone();
+    exact.album_fit=1;
+    let candidates=[long,other,exact];
+    assert_eq!(choose_verse(&candidates,100.0).unwrap().0,2);
+    assert_eq!(choose_verse(&candidates,105.0).unwrap().0,0);
+    assert_eq!(choose_verse(&candidates,115.0),None);
+    assert_eq!(choose_verse(&candidates,0.0).unwrap().0,2);
+}
+
+// Only strip explicit collaborator separators: an ampersand can be part of a band's name.
+pub(crate) fn primary_artist(artist: &str) -> &str {
+    let lower = artist.to_ascii_lowercase();
+    let end = [",", ";", " feat.", " feat ", " featuring ", " ft.", " ft "]
+        .iter().filter_map(|separator| lower.find(separator)).min().unwrap_or(artist.len());
+    artist[..end].trim()
+}
+
+fn artist_matches(requested: &str, returned: &str) -> bool {
+    let (a,b) = (requested.trim().to_lowercase(),returned.trim().to_lowercase());
+    if a.is_empty() || b.is_empty() { return false }
+    if a == b { return true }
+    let (first_a,first_b) = (primary_artist(&a),primary_artist(&b));
+    // Do not equate two differently credited collaborations with each other.
+    first_a == first_b && !first_a.is_empty() && ((first_a == a) != (first_b == b))
+}
+
+#[test]
+fn lyric_artist_collaborations() {
+    assert!(artist_matches("Artiste, Invitée", "Artiste"));
+    assert!(artist_matches("ARTISTE", "Artiste feat. Invitée"));
+    assert!(artist_matches("Artiste featuring Invitée", "artiste"));
+    assert!(!artist_matches("Artiste, Alice", "Artiste, Bob"));
+    assert!(!artist_matches("Artiste", "Artiste Junior"));
+    assert!(!artist_matches("Simon & Garfunkel", "Simon"));
+    assert!(!artist_matches("", ""));
+}
+
+fn request_verses(m: &Snap) -> Receiver<VerseCandidate> {
+    enum Source { Search { exact: bool, primary: bool }, BetterLyrics, Ttml(String) }
+    let (tx,rx) = channel();
+    let mut servers = vec![Source::BetterLyrics, Source::Search { exact:false, primary:false }];
+    if primary_artist(&m.artist) != m.artist.trim() && !primary_artist(&m.artist).is_empty() {
+        servers.push(Source::Search { exact:false, primary:true });
+    }
+    if !m.album.is_empty() && m.end>0 { servers.push(Source::Search { exact:true, primary:false }) }
+    let mut urls = Vec::new();
+    for key in ["lyrics_ttml_1","lyrics_ttml_2","lyrics_ttml_3"] {
+        if let Some(url) = crate::settings::text(key) && url.starts_with("https://") && !urls.contains(&url) {
+            urls.push(url.clone());
+            servers.push(Source::Ttml(url));
+        }
+    }
+    for server in servers {
+        let tx = tx.clone();
+        let (title,artist,album,duration) = (m.title.clone(),m.artist.clone(),m.album.clone(),m.end as f64/1e7);
+        let _ = std::thread::Builder::new().spawn(move || {
+            use windows::Win32::System::Com::*;
+            let init = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+            let rows = match server {
+                Source::Search { exact, primary } => {
+                    let query_artist = if primary { primary_artist(&artist) } else { &artist };
+                    search_lines(&title,&artist,&album,duration,exact,query_artist)
+                },
+                Source::BetterLyrics => better_lyrics_ttml(&title,&artist,&album,duration).map(|vocals|vec![VerseCandidate { vocals,duration,album_fit:1 }]),
+                Source::Ttml(url) => remote_ttml(&url,&title,&artist,&album,duration).map(|vocals|vec![VerseCandidate { vocals,duration:0.0,album_fit:0 }]),
+            };
+            if let Ok(rows) = rows {
+                for candidate in rows {
+                    if !candidate.vocals.rows.is_empty() && tx.send(candidate).is_err() { break }
+                }
+            }
+            if init.is_ok() { unsafe { CoUninitialize() } }
+        });
+    }
+    rx
+}
+
+fn parse_better_lyrics_json(body: &str) -> Result<crate::ttml::Vocals> {
+    use windows::Data::Json::JsonObject;
+    let ttml = JsonObject::Parse(&HSTRING::from(body))?.GetNamedString(h!("ttml"))?.to_string_lossy();
+    crate::ttml::voices(&ttml)
+}
+
+fn better_lyrics_ttml(title: &str, artist: &str, album: &str, seconds: f64) -> Result<crate::ttml::Vocals> {
+    use windows::{Foundation::Uri, Web::Http::HttpClient};
+    let who = primary_artist(artist);
+    let cache_key = format!("{who}\t{title}\t{album}");
+    if let Some(cached) = crate::cache::get("ttml", &cache_key) {
+        if let Ok(vocals) = crate::ttml::voices(&cached) && !vocals.rows.is_empty() {
+            return Ok(vocals);
+        }
+    }
+    let escape = |s: &str| Uri::EscapeComponent(&HSTRING::from(s));
+    let mut url = format!("https://lyrics-api.boidu.dev/getLyrics?s={}&a={}", escape(title)?.to_string_lossy(), escape(who)?.to_string_lossy());
+    if !album.is_empty() {
+        url.push_str(&format!("&al={}", escape(album)?.to_string_lossy()));
+    }
+    if seconds > 0.0 && seconds.is_finite() {
+        url.push_str(&format!("&d={:.0}", seconds));
+    }
+    let body = HttpClient::new()?.GetStringAsync(&Uri::CreateUri(&HSTRING::from(url))?)?.join()?;
+    if body.len() > 2_000_000 { return Err(Error::empty()) }
+    let text = body.to_string_lossy();
+    let vocals = parse_better_lyrics_json(&text)?;
+    if !vocals.rows.is_empty() {
+        if let Ok(ttml) = windows::Data::Json::JsonObject::Parse(&HSTRING::from(&text)).and_then(|o| o.GetNamedString(h!("ttml"))) {
+            crate::cache::set("ttml", &cache_key, &ttml.to_string_lossy());
+        }
+    }
+    Ok(vocals)
+}
+
+fn search_lines(title: &str, artist: &str, album: &str, seconds: f64, exact: bool, query_artist: &str) -> Result<Vec<VerseCandidate>> {
+    use windows::{Data::Json::JsonArray, Foundation::Uri, Web::Http::HttpClient};
+    let escape = |s: &str| Uri::EscapeComponent(&HSTRING::from(s));
+    let query = format!("track_name={}&artist_name={}",escape(title)?.to_string_lossy(),escape(query_artist)?.to_string_lossy());
+    let url = if exact {
+        format!("https://lrclib.net/api/get-cached?{query}&album_name={}&duration={:.0}",escape(album)?.to_string_lossy(),seconds)
+    } else { format!("https://lrclib.net/api/search?{query}") };
+    let data = HttpClient::new()?.GetStringAsync(&Uri::CreateUri(&HSTRING::from(url))?)?.join()?;
+    if data.len()>4_000_000 { return Ok(vec![]) }
+    let list = if exact { JsonArray::Parse(&HSTRING::from(format!("[{}]",data.to_string_lossy())))? } else { JsonArray::Parse(&data)? };
+    let mut best = vec![];
+    for i in 0..list.Size()?.min(50) {
+        let Ok(item) = list.GetObjectAt(i) else { continue };
+        let field = |key: &HSTRING| item.GetNamedString(key).map(|s| s.to_string_lossy()).unwrap_or_default();
+        if field(h!("trackName")).to_lowercase() != title.to_lowercase() || !artist_matches(artist,&field(h!("artistName"))) { continue }
+        let duration = item.GetNamedNumber(h!("duration")).unwrap_or_default();
+        if !duration.is_finite() || duration <= 0.0 { continue }
+        let record = field(h!("albumName"));
+        let album_fit = if album.is_empty() || record.is_empty() { 0 } else if album.to_lowercase()==record.to_lowercase() { 1 } else { -1 };
+        let rows = lyric_lines(&field(h!("syncedLyrics")));
+        if rows.len()>=2 { best.push(VerseCandidate { vocals:rows.into(),duration,album_fit }) }
+    }
+    Ok(best)
+}
+
+// Standard cubic ease-out for line scrolling and opacity cross-fades.
+fn lyric_ease(progress: f64) -> f64 {
+    let u = 1.0 - progress.clamp(0.0, 1.0);
+    1.0 - u * u * u
+}
+
+#[test]
+fn ease_monotonic() {
+    assert!(lyric_ease(0.0)<0.001 && lyric_ease(1.0)==1.0);
+    for i in 1..101 { assert!(lyric_ease(i as f64/100.0)>=lyric_ease((i-1) as f64/100.0)) }
+}
+
+// Minimum gap between vocal lines (in 100 ns units) to show interlude dots.
+// Never infer a vocal end time when a provider only supplies line start times.
+const INSTRUMENTAL_MIN: i64 = 30_000_000;
+
+fn add_interludes(v: crate::ttml::Vocals) -> crate::ttml::Vocals {
+    let mut result = crate::ttml::Vocals::default();
+    let mut finish = Some(0_i64);
+    let mut group_at = None;
+    for (i,(at,text)) in v.rows.into_iter().enumerate() {
+        if group_at != Some(at) {
+            if let Some(end) = finish && at.saturating_sub(end) >= INSTRUMENTAL_MIN && !text.trim().is_empty() {
+                result.rows.push((end,String::new()));
+                result.backing.push(false);
+                result.opposite.push(false);
+            }
+            group_at = Some(at);
+            finish = Some(at);
+        }
+        let marks = timed_words(&text);
+        if !text.trim().is_empty() {
+            finish = match (finish,marks.last()) {
+                (Some(t),Some((end,""))) => Some(t.max(*end)),
+                _ => None,
+            };
+        } else { finish = None }
+        result.rows.push((at,text));
+        result.backing.push(v.backing.get(i).copied().unwrap_or(false));
+        result.opposite.push(v.opposite.get(i).copied().unwrap_or(false));
+    }
+    result
+}
+
+#[test]
+fn instrumental_uses_last_voice() {
+    let v = lyric_lines("[00:05]<00:05>A<00:06>\n[00:05]<00:05>B<00:07>\n[00:10]C\n[00:20]D");
+    let r = add_interludes(crate::ttml::Vocals { rows:v,backing:vec![false,true,false,false],opposite:vec![true,true,false,false] });
+    assert_eq!(r.rows.iter().map(|r| r.0/10000000).collect::<Vec<_>>(),[0,5,5,7,10,20]);
+    assert_eq!(r.backing,[false,false,true,false,false,false]);
+    assert_eq!(r.opposite,[false,true,true,false,false,false]);
+    assert_eq!(add_interludes(lyric_lines("[00:02]A\n[00:06]B").into()).rows.len(),2);
+    assert_eq!(add_interludes(lyric_lines("[00:03]\n[00:08]B").into()).rows.len(),2);
+}
+
+fn dot_group(seconds: f64, duration: f64) -> (f64,f64) {
+    let fade_in = (seconds/0.5).clamp(0.0,1.0);
+    let remaining = duration-seconds;
+    let fade_out = (remaining/0.12).clamp(0.0,1.0);
+    let size = if seconds < 0.25 { (seconds/0.25).max(0.0) }
+        else { 1.0+0.1*((seconds-0.25)/(duration-0.37).max(0.001)).clamp(0.0,1.0) };
+    (size*fade_out,fade_in*fade_out)
+}
+
+#[test]
+fn dot_group_edges() {
+    assert_eq!(dot_group(0.0,4.0),(0.0,0.0));
+    assert_eq!(dot_group(0.25,4.0),(1.0,0.5));
+    assert_eq!(dot_group(4.0,4.0),(0.0,0.0));
+}
+
+fn interlude_dot(time: f64, index: usize) -> (f64,f64,f64) {
+    let t = (time * 3.0 - index as f64).clamp(0.0,1.0);
+    let wave = (t * std::f64::consts::PI).sin();
+    let scale = 0.8 + 0.2*t + 0.08*wave;
+    let lift = -0.10*wave;
+    (scale,lift,0.35+0.65*t)
+}
+
+#[test]
+fn dots_in_order() {
+    assert_eq!(interlude_dot(0.0,0),(0.8,0.0,0.35));
+    assert!(interlude_dot(0.25,0).2 > interlude_dot(0.25,1).2);
+    let (s,l,o) = interlude_dot(1.0,2);
+    assert!((s-1.0).abs()<1e-6 && l.abs()<1e-6 && (o-1.0).abs()<1e-6);
+}
+
+fn vocal_glow(t: f64) -> f64 {
+    (t / 0.2).min(1.0).min((1.0-t)/0.35).max(0.0)
+}
+
+#[test]
+fn glow_keys() {
+    for (t,v) in [(0.0,0.0),(0.2,1.0),(0.65,1.0),(1.0,0.0)] { assert!((vocal_glow(t)-v).abs()<1e-6) }
+}
+
+fn vocal_pose(t: f64) -> (f64,f64) {
+    let wave = (t.clamp(0.0,1.0) * std::f64::consts::PI).sin();
+    (1.0 + 0.05*wave, -0.018*wave)
+}
+
+#[test]
+fn vocal_peak() {
+    assert!((vocal_pose(0.5).0-1.05).abs()<1e-6);
+    let (s,y) = vocal_pose(1.0);
+    assert!((s-1.0).abs()<1e-6 && y.abs()<1e-6);
+}
+
+#[test]
+fn syllable_boundaries() {
+    assert_eq!(timed_words(" <00:01.00>É<00:01.35>té<00:02.00>"), [(10000000,"É"),(13500000,"té"),(20000000,"")]);
+    assert!(timed_words("<00:01>a<00:02>b<bad").is_empty());
+}
+
+// Line-advance scroll window timing, in Windows 100 ns units.
+fn scroll_window(rows: &[(i64,String)], head: usize) -> (i64,i64) {
+    let duration = (bloom_scroll(rows,head)*1e7).round() as i64;
+    let Some((at,_)) = rows.get(head) else { return (0,0) };
+    if head == 0 { return (*at,*at) }
+    let previous = voice_group(rows,head);
+    let mut finish = rows[previous].0;
+    for (_,text) in &rows[previous..head] {
+        let marks = timed_words(text);
+        if let Some((end,"")) = marks.last().copied() { finish = finish.max(end) }
+        else { finish = *at; break }
+    }
+    let start = at.saturating_sub(duration).max(finish.min(*at));
+    (start,start.saturating_add(duration))
+}
+
+// Standard smoothstep curve for active-line scale transitions.
+fn bloom_scale_curve(fraction: f64) -> f64 {
+    let t = fraction.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn bloom_scale(rows: &[(i64,String)], index: usize, pos: i64) -> f64 {
+    let at = rows[index].0;
+    let first = rows.partition_point(|r|r.0 < at);
+    let next = voice_group_end(rows,index);
+    let begin = scroll_window(rows,first).0.min(at);
+    let rise = bloom_scale_curve((pos.saturating_sub(begin) as f64-1_500_000.0)/5_000_000.0);
+    let fall = if next < rows.len() {
+        let leave = scroll_window(rows,next).0.max(at);
+        bloom_scale_curve((pos.saturating_sub(leave) as f64-500_000.0)/3_500_000.0)
+    } else { 0.0 };
+    0.98+0.02*rise*(1.0-fall)
+}
+
+#[test]
+fn bloom_scale_timing() {
+    let v = lyric_lines("[00:01]<00:01>A<00:02>\n[00:04]B\n[00:04]C\n[00:06]D");
+    assert_eq!(bloom_scale(&v,1,34000000),0.98);
+    assert_eq!(bloom_scale(&v,1,39000000),1.0);
+    assert_eq!(bloom_scale(&v,2,39000000),1.0);
+    assert_eq!(bloom_scale(&v,2,64000000),0.98);
+    assert_eq!(bloom_scale_curve(0.0),0.0);
+    assert_eq!(bloom_scale_curve(0.5),0.5);
+    assert_eq!(bloom_scale_curve(1.0),1.0);
+    for i in 1..101 { assert!(bloom_scale_curve(i as f64/100.0)>=bloom_scale_curve((i-1) as f64/100.0)) }
+}
+
+// Wrap at syllable boundaries only when there is no intervening word break.
+fn wrap_vocals(words: &[(i64,&str)], widths: &[f64]) -> Vec<(f64,usize)> {
+    let mut result = Vec::with_capacity(words.len());
+    let (mut x,mut line) = (0.0,0);
+    for (j,(_,word)) in words.iter().enumerate() {
+        let start = j==0 || words[j-1].1.ends_with(char::is_whitespace);
+        let mut needed = widths[j];
+        if start && !word.ends_with(char::is_whitespace) {
+            for k in j+1..words.len() {
+                needed += widths[k];
+                if words[k].1.ends_with(char::is_whitespace) { break }
+            }
+        }
+        if x > 0.0 && widths[j] > 0.0 && x+needed > 1120.0 {
+            x=0.0; line+=1;
+        }
+        result.push((x,line));
+        x+=widths[j];
+    }
+    result
+}
+
+#[test]
+fn wrapped_syllables_stay_together() {
+    let w = [(0,"a "),(1,"ab"),(2,"cd "),(3,"")];
+    assert_eq!(wrap_vocals(&w,&[1000.0,90.0,80.0,0.0]),[(0.0,0),(0.0,1),(90.0,1),(170.0,1)]);
+}
+
+fn scroll_focus(rows: &[(i64,String)], line: usize, pos: i64) -> (usize,f64,f64) {
+    if line == 0 { return (0,0.0,0.0) }
+    let mut head = voice_group(rows,line);
+    if line < rows.len() && pos >= scroll_window(rows,line).0 { head = line }
+    let (begin,end) = scroll_window(rows,head);
+    let remaining = (end.saturating_sub(pos) as f64 / (end-begin).max(1) as f64).clamp(0.0,1.0);
+    (head,(head-voice_group(rows,head)) as f64,remaining)
+}
+
+#[test]
+fn bloom_seek_and_pause() {
+    let v = lyric_lines("[00:01]<00:01>A<00:02>\n[00:04]B\n[00:06]C");
+    assert_eq!(scroll_focus(&v,1,32000000).0,0);
+    assert_eq!(scroll_focus(&v,1,36250000),(1,1.0,0.5));
+    assert_eq!(scroll_focus(&v,2,40000000).2,0.0);
+    assert_eq!(scroll_focus(&v,3,60000000).2,1.0);
+}
+
+fn bloom_scroll(rows: &[(i64,String)], start: usize) -> f64 {
+    if start == 0 || start >= rows.len() { return 0.75 }
+    let previous = voice_group(rows,start);
+    let mut end = rows[previous].0;
+    for (_,v) in &rows[previous..start] {
+        let w = timed_words(v);
+        let Some((stamp,"")) = w.last().copied() else { return 0.45 };
+        end = end.max(stamp);
+    }
+    let gap = rows[start].0.saturating_sub(end) as f64/10000.0;
+    (450.0+300.0*((gap-200.0)/550.0).clamp(0.0,1.0)).round()/1000.0
+}
+
+#[test]
+fn bloom_gap() {
+    let v = lyric_lines("[00:01]<00:01>A<00:02>\n[00:01]<00:01>B<00:02.95>\n[00:03]<00:03>C<00:04>\n[00:05]D");
+    assert_eq!(bloom_scroll(&v,2),0.45);
+    assert_eq!(bloom_scroll(&v,3),0.75);
+}
+
+// Inactive backing rows collapse smoothly and stop accepting clicks.
+// A background voice belongs to the lead group, not to an opposite-aligned duet.
+fn backing_visibility(stamp: i64, stop: i64, pos: i64) -> (f64,f64) {
+    let entered = pos.saturating_sub(stamp) as f64 / 1e7;
+    let left = pos.saturating_sub(stop) as f64 / 1e7;
+    let ease_out = |v:f64| 1.0-(1.0-v.clamp(0.0,1.0)).powi(3);
+    let extent = ease_out(entered/0.5)*(1.0-ease_out(left/0.3));
+    let opacity = ease_out((entered-0.1)/0.35)*(1.0-ease_out(left/0.12));
+    (extent,opacity)
+}
+
+#[test]
+fn backing_collapse() {
+    assert_eq!(backing_visibility(10_000_000,30_000_000,0),(0.0,0.0));
+    assert_eq!(backing_visibility(10_000_000,30_000_000,20_000_000),(1.0,1.0));
+    let (space,alpha) = backing_visibility(10_000_000,30_000_000,31_500_000);
+    assert!(space>0.0 && alpha==0.0);
+    assert_eq!(backing_visibility(10_000_000,30_000_000,33_000_000),(0.0,0.0));
+}
+
+fn timed_background_active(text: &str, pos: i64) -> bool {
+    let words = timed_words(text);
+    matches!((words.first(),words.last()),
+        (Some((start,_)),Some((end,""))) if *start <= pos && pos < *end)
+}
+
+#[test]
+fn background_singing_across_next_line() {
+    let line = "<00:01>Echo <00:05>continues<00:07>";
+    assert!(!timed_background_active(line,9_999_999));
+    assert!(timed_background_active(line,55_000_000));
+    assert!(!timed_background_active(line,70_000_000));
+    let rows = lyric_lines(&format!("[00:01]Lead\n[00:01]{line}\n[00:05]Next"));
+    assert!(verse_score(&rows,10.0,0.0,&[false,true,false]).unwrap()
+        > verse_score(&rows,10.0,0.0,&[]).unwrap());
+}
+
+fn voice_group_end(rows: &[(i64,String)], index: usize) -> usize {
+    rows.get(index).map_or(rows.len(), |row| rows.partition_point(|r| r.0 <= row.0))
+}
+
+fn voice_group(rows: &[(i64,String)], end: usize) -> usize {
+    if end == 0 { return 0 }
+    let stamp = rows[end-1].0;
+    rows[..end].partition_point(|r| r.0 < stamp)
+}
+
+#[test]
+fn more_than_two_simultaneous_voices() {
+    let v = lyric_lines("[00:01]<00:01>A<00:02>B<00:03>\n[00:01]Echo one\n[00:01]Echo two\n[00:05]Next");
+    assert!(verse_score(&v,10.0,0.0,&[]).is_some());
+    assert_eq!(voice_group(&v,3),0);
+    assert_eq!(voice_group_end(&v,0),3);
+    assert_eq!(voice_group_end(&v,1),3);
+    assert_eq!(voice_group_end(&v,2),3);
+    assert_eq!(bloom_scale(&v,0,20_000_000),bloom_scale(&v,2,20_000_000));
+    assert_eq!(scroll_focus(&v,3,20_000_000).0,0);
+    let excessive = vec![(10_000_000,"X".to_string());17];
+    assert!(verse_score(&excessive,10.0,0.0,&[]).is_none());
+}
+
+#[test]
+fn simultaneous_voices() {
+    let v = lyric_lines("[00:01]a\n[00:01]b\n[00:03]c");
+    assert_eq!(voice_group(&v,0),0);
+    assert_eq!(voice_group(&v,2),0);
+    assert_eq!(voice_group(&v,3),2);
+}
+
+// Right-to-left lines align right and sweep backward. Base direction follows
+// the first strong letter, ignoring timestamps, neutral punctuation and numbers.
+fn verse_rtl(s: &str) -> bool {
+    for ch in s.chars() {
+        match ch {
+            '\u{200f}' | '\u{061c}' => return true,
+            '\u{200e}' => return false,
+            c if c.is_alphabetic() => return matches!(c as u32,
+                0x590..=0x8ff | 0xfb1d..=0xfdff | 0xfe70..=0xfefc |
+                0x10800..=0x10fff | 0x1e800..=0x1eeff),
+            _ => {}
+        }
+    }
+    false
+}
+
+fn lyric_bounds(paired: bool, rtl: bool, extent: f64, offset: f64, width: f64, amount: f64) -> (f64,f64) {
+    let edge = if paired ^ rtl { 1160.0-extent } else { 40.0 };
+    if rtl { (edge+extent-offset-width,edge+extent-offset-width*amount) }
+    else { (edge+offset,edge+offset) }
+}
+
+#[test]
+fn right_to_left_sweep() {
+    assert!(verse_rtl("123 (אבג)"));
+    assert!(verse_rtl("… العربية"));
+    assert!(!verse_rtl("Été"));
+    assert!(!verse_rtl("東京"));
+    assert_eq!(lyric_bounds(false,true,300.0,0.0,100.0,0.25),(1060.0,1135.0));
+    assert_eq!(lyric_bounds(true,true,300.0,100.0,200.0,1.0),(40.0,40.0));
+    assert_eq!(lyric_bounds(true,false,300.0,100.0,200.0,0.25),(960.0,960.0));
+}
+
+fn timed_words(mut s: &str) -> Vec<(i64,&str)> {
+    let mut out = vec![];
+    s = s.trim_start();
+    while let Some((tag, tail)) = s.strip_prefix('<').and_then(|v| v.split_once('>')) {
+        let Some((m,sec)) = tag.split_once(':') else { return vec![] };
+        let (Ok(m),Ok(sec)) = (m.parse::<u32>(),sec.parse::<f64>()) else { return vec![] };
+        if !(0.0..60.0).contains(&sec) { return vec![] }
+        let n = tail.find('<').unwrap_or(tail.len());
+        out.push((((m as f64 * 60.0 + sec)*1e7).round() as i64,&tail[..n]));
+        s = &tail[n..];
+    }
+    if !s.is_empty() { return vec![] }
+    if out.len() < 2 || out.windows(2).any(|p| p[0].0 >= p[1].0) { out.clear() }
+    out
+}
+
+#[test]
+fn karaoke_marks() {
+    assert_eq!(timed_words("<00:01.2>A <00:02>B"), [(12000000,"A "),(20000000,"B")]);
+    assert!(timed_words("<00:05>A<00:01>B").is_empty());
+}
+
+fn lyric_position(ticks: i64, duration: i64, advance_ms: i32) -> i64 {
+    ticks.saturating_add(i64::from(advance_ms)*10_000).clamp(0,duration.max(0))
+}
+
+#[test]
+fn sync_adjustment() {
+    assert_eq!(lyric_position(20_000_000,100_000_000,100),21_000_000);
+    assert_eq!(lyric_position(20_000_000,100_000_000,-100),19_000_000);
+    assert_eq!(lyric_position(0,100_000_000,-100),0);
+    assert_eq!(lyric_position(100_000_000,100_000_000,100),100_000_000);
+}
+
+fn lyric_lines(text: &str) -> Vec<(i64, String)> {
+    let offset = text.lines().filter_map(|row| row.trim_start_matches('\u{feff}').trim().strip_prefix("[offset:")?.strip_suffix(']')?.trim().parse::<i64>().ok()).last().unwrap_or(0).saturating_mul(10000);
+    let mut lines = Vec::new();
+    for row in text.lines() {
+        let mut rest = row.trim_start_matches(|c: char| c == '\u{feff}' || c.is_whitespace());
+        let mut stamps = Vec::new();
+        while let Some((tag, tail)) = rest.strip_prefix('[').and_then(|v| v.split_once(']')) {
+            let Some((m, sec)) = tag.split_once(':') else { break };
+            let (Ok(m), Ok(sec)) = (m.parse::<u32>(), sec.parse::<f64>()) else { break };
+            if !(0.0..60.0).contains(&sec) { break }
+            stamps.push(((m as f64 * 60.0 + sec) * 10_000_000.0).round() as i64);
+            rest = tail;
+        }
+        let Some(&first) = stamps.first() else { continue };
+        let words = timed_words(rest);
+        for stamp in stamps {
+            let at = stamp.saturating_sub(offset).max(0);
+            let value = if words.is_empty() || (at == first && offset == 0) { rest.trim().to_owned() } else {
+                let mut adjusted: Vec<(i64,String)> = Vec::new();
+                for (t,v) in &words {
+                    let at = t.saturating_add(stamp.saturating_sub(first)).saturating_sub(offset).max(0);
+                    if let Some(last) = adjusted.last_mut() && last.0 == at { last.1.push_str(v); }
+                    else { adjusted.push((at,(*v).to_owned())); }
+                }
+                if adjusted.len() == 1 { adjusted.remove(0).1 }
+                else { adjusted.iter().map(|(t,v)| format!("<{:02}:{:02}.{:07}>{v}",t/600000000,t/10000000%60,t%10000000)).collect() }
+            };
+            lines.push((at,value));
+        }
+    }
+    lines.sort_by_key(|l| l.0);
+    lines
+}
+
+#[test]
+fn lyric_timestamps_allow_indentation() {
+    let v = lyric_lines("  [00:01]First\n\t[00:02]Second");
+    assert_eq!(v,vec![(10000000,"First".into()),(20000000,"Second".into())]);
+}
+
+#[test]
+fn offset_with_bom_is_applied() {
+    let v = lyric_lines("\u{feff}[offset:+1000]\n[00:02]Example");
+    assert_eq!(v,vec![(10000000,"Example".into())]);
+}
+
+#[test]
+fn offset_fully_clamped_line_remains_readable() {
+    let v = lyric_lines("[offset:+5000]\n[00:01]<00:01>A<00:02>B<00:03>");
+    assert_eq!(v,vec![(0,"AB".into())]);
+}
+
+#[test]
+fn offset_merges_clamped_syllables() {
+    let v = lyric_lines("[offset:+3000]\n[00:01]<00:01>A<00:02>B<00:04>C<00:05>");
+    assert_eq!(timed_words(&v[0].1),[(0,"AB"),(10000000,"C"),(20000000,"")]);
+}
+
+#[test]
+fn offset_clamps_before_start() {
+    let v = lyric_lines("[offset:+2000]\n[00:01]<00:01>A<00:03>B<00:04>");
+    assert_eq!(v[0].0,0);
+    assert_eq!(timed_words(&v[0].1),[(0,"A"),(10000000,"B"),(20000000,"")]);
+}
+
+#[test]
+fn repeat_sync() {
+    let v = lyric_lines("[00:02][00:12]<00:02>A<00:02.30>B<00:03>\n[offset:+150]");
+    assert_eq!(v[0].0,18500000);
+    assert_eq!(timed_words(&v[1].1)[1].0,121500000);
+    assert_eq!(lyric_lines("[offset:-250]\n[00:00]x")[0].0,2500000);
+}
+
+#[test]
+fn lyric_timing() {
+    let list = lyric_lines("[00:02.50][00:04]B\n[ar:test]\n[00:01]A");
+    assert_eq!(list.iter().map(|l| l.0).collect::<Vec<_>>(), [10000000,25000000,40000000]);
+}
+
+fn same_release(old: &Snap, new: &Snap) -> bool {
+    !new.album.trim().is_empty() && !new.album_by().is_empty() &&
+    old.id == new.id && old.album.trim().eq_ignore_ascii_case(new.album.trim()) &&
+    artist_matches(old.album_by(), new.album_by())
+}
+
+#[test]
+fn album_loop_lifetime() {
+    let mut a = Snap::visual_fixture(0);
+    a.artist = "Artist".into();
+    a.album = "Record".into();
+    a.title = "A".into();
+    let mut b = a.clone();
+    b.title = "B".into();
+    assert!(same_release(&a,&b));
+    b.artist = "Artist, Guest".into();
+    assert!(same_release(&a,&b));
+    a.artist = "Artist, Other".into();
+    assert!(!same_release(&a,&b));
+    a.album_artist = "Album Artist".into();
+    b.album_artist = "Album Artist".into();
+    assert!(same_release(&a,&b));
+    b.album_artist = "Other Album Artist".into();
+    assert!(!same_release(&a,&b));
+    a.album_artist.clear(); b.album_artist.clear();
+    a.artist = "Artist".into();
+    b.album = "Record (Deluxe)".into();
+    assert!(!same_release(&a,&b));
+    b.album.clear();
+    assert!(!same_release(&b,&b));
+}
+
+// Render and hit-test in one coordinate system. Never stretch a verse under a dragged player.
+fn fit_verses(w: f64, h: f64, panel: Option<(f64,f64,f64,f64)>) -> (f64,f64,f64) {
+    let edge = w*0.025;
+    let mid = h*0.48;
+    let fit = |l:f64,t:f64,r:f64,b:f64| {
+        let scale = ((r-l)/1200.0).min((b-t)/900.0).max(0.0);
+        let x = l+(r-l-1200.0*scale)*0.5;
+        let y = (mid-450.0*scale).clamp(t,(b-900.0*scale).max(t));
+        (x,y,scale)
+    };
+    let Some((l,t,r,b))=panel else { return fit(w*0.105,h*0.01,w-edge,h*0.95) };
+    let mut best = fit(w*0.105,h*0.01,l-edge,h*0.95);
+    let other = fit(r+edge,h*0.01,w-edge,h*0.95);
+    if other.2 > best.2 { best=other }
+    if best.2 < h/1450.0 {
+        for option in [fit(w*0.105,h*0.01,w-edge,t-h*0.02),fit(w*0.105,b+h*0.02,w-edge,h*0.95)] {
+            if option.2 > best.2*1.10 { best=option }
+        }
+    }
+    best
+}
+
+#[test]
+fn lyric_panel_exclusion() {
+    for (w,h) in [(1920.0,1080.0),(2560.0,1080.0),(1080.0,1920.0),(1280.0,720.0)] {
+        for (u,v) in [(0.5,0.5),(0.15,0.3),(0.7,0.7),(0.5,0.92)] {
+            let (l,t,r,b)=(w*u-h*0.28,h*v-h*0.17,w*u+h*0.28,h*v+h*0.17);
+            let (x,y,k)=fit_verses(w,h,Some((l,t,r,b)));
+            assert!(k>0.0 && x>=0.0 && y>=0.0 && x+1200.0*k<=w+0.001 && y+900.0*k<=h+0.001);
+            assert!(x+1200.0*k<=l || x>=r || y+900.0*k<=t || y>=b);
+        }
+    }
+}
 
 pub struct Scene {
+    art_rx: Option<Receiver<Option<Pic>>>, online_pic: Option<Pic>, art_asked: bool,
+    verse_candidates: Vec<VerseCandidate>, verse_selected: Option<usize>, verse_duration: i64, backing: Vec<bool>, opposite: Vec<bool>, fetch: Option<Receiver<VerseCandidate>>, requested: bool, verse: Option<Sprite>, verse_hover: Option<usize>, verse_hover_boxes: Vec<(f64,f64,f64,f64,usize)>, verse_hits: Vec<(f64,f64,f64,f64,i64)>, verse_heights: Vec<Option<f64>>, advance_ms: i32, scroll_head: usize, scroll_rows: f64, shift: f64, word_tick: i64,
+    motion_start: Option<Instant>, pub animate: bool, pub motion_player: crate::clip::Clip, motion_rx: Option<Receiver<crate::clip::MotionEvent>>, motion_failed: bool,
+    lyrics: bool, lines: Vec<(i64,String)>, line: usize,
     w: f64, h: f64, k: f64, p: f64, n: f64, pub middle: bool,
     o: Option<Design>, m: Arc<Snap>, shapes: Shapes, face: String,
-    c: Colors, from: Rgb, to: Rgb, fade: f64, dirty: Dirty,
+    c: Colors, from: Rgb, to: Rgb, to_secondary: Option<Rgb>, fade: f64, dirty: Dirty,
     panel: Option<Panel>, land: Vec<Sprite>, sky: Option<Sprite>, low: Target, orb: Option<Sprite>, ring: Option<Sprite>, clock: Option<(Sprite, f64, f64)>,
     image: Option<(Tex, f64, f64, f64, f64)>, solid: Rgb, mode: Mode,
     word: Option<Tex>, look: usize, art: u32, arts: (Sender<(u32, usize, Pic)>, Receiver<(u32, usize, Pic)>), making: Option<String>, busy: bool,
@@ -98,8 +828,11 @@ impl Scene {
         let cut = 0.6 / k.max(1.0);
         let low = gpu.target((w * cut) as u32, (h * cut) as u32, false)?;
         Ok(Scene {
+            art_rx: None, online_pic: None, art_asked: false,
+            verse_candidates: vec![], verse_selected: None, verse_duration: -1, backing: vec![], opposite: vec![], fetch: None, requested: false, verse: None, verse_hover: None, verse_hover_boxes: vec![], verse_hits: vec![], verse_heights: vec![], advance_ms: 0, scroll_head: 0, scroll_rows: 1.0, shift: 0.0, word_tick: -1, motion_start: None, motion_player: Default::default(), motion_rx: None, motion_failed: false, animate: crate::settings::text("art_motion").as_deref() == Some("sim"),
+            lyrics: crate::settings::text("lyrics").as_deref() == Some("sim"), lines: vec![], line: 0,
             w, h, k, p: k, n: k, middle: true, o: None, m: Default::default(), shapes, face: gpu.g.font(&["Segoe UI Variable Display".into(), "Segoe UI".into()]),
-            c: Colors::of(PURPLE), from: PURPLE, to: PURPLE, fade: 1.0, dirty: Dirty::default(),
+            c: Colors::of(PURPLE), from: PURPLE, to: PURPLE, to_secondary: None, fade: 1.0, dirty: Dirty::default(),
             panel: None, land: vec![], sky: None, low, orb: None, ring: None, clock: None, image: None, solid: BLACK, mode: Mode::Smoke,
             word: None, look: 0, art: 0, arts: channel(), making: None, busy: false, faces: [None, None], track: "?".into(), shown: u32::MAX, seen: false,
             time: Default::default(), clock_text: Default::default(), done: 0.0, toast: None, state: String::new(), hero_at: (0.0, 0.0), centre: (w / 2.0, h / 2.0), hot: Hit::None,
@@ -115,6 +848,22 @@ impl Scene {
     pub fn area(&self) -> (f64, f64, f64, f64) {
         let (x, y) = ((PW / 2.0 + 26.0) * self.p, (PH / 2.0 + 26.0) * self.p);
         (self.centre.0 - x, self.centre.1 - y, self.centre.0 + x, self.centre.1 + y)
+    }
+
+    /// Union of the player card and visible lyrics hit boxes in screen pixels
+    /// so clicking lyrics works even when no fullscreen music video is active.
+    pub fn hit_area(&self) -> (f64, f64, f64, f64) {
+        let (mut l, mut t, mut r, mut b) = self.area();
+        if self.lyrics && self.m.spotify() && !self.lines.is_empty() {
+            let (ox, oy, k) = self.verse_rect();
+            for &(x, y, w, h, _) in &self.verse_hits {
+                l = l.min(ox + x * k);
+                t = t.min(oy + y * k);
+                r = r.max(ox + (x + w) * k);
+                b = b.max(oy + (y + h) * k);
+            }
+        }
+        (l, t, r, b)
     }
 
     // ---------- escolhas do usuario ----------
@@ -162,10 +911,35 @@ impl Scene {
         self.dirty.any = true;
     }
 
+    pub fn reset_place(&mut self) {
+        if let Some(o) = &mut self.o { o.place = None }
+        self.arrange();
+        self.toast("Position reset".into());
+    }
+
     fn recolor(&mut self, still: bool) {
-        let to = cover::readable(self.o().color.or(self.m.color.map(vivid)).unwrap_or(PURPLE), BLACK);
-        (self.from, self.to, self.fade) = (self.c.a, to, if still { 1.0 } else { 0.0 });
-        if still { self.c = Colors::of(to); self.dirty.colors = true }
+        let pal = if self.music() {
+            self.online_pic.as_ref().or(self.m.cover.as_deref()).and_then(Pic::palette)
+        } else {
+            None
+        };
+        let wall_color = if !self.music() {
+            reg(w!("Control Panel\\Desktop"), w!("WallPaper"))
+                .and_then(|f| Pic::file(&f, 160))
+                .or_else(|| Pic::file(&format!("{}\\Microsoft\\Windows\\Themes\\TranscodedWallpaper", std::env::var("APPDATA").unwrap_or_default()), 160))
+                .and_then(|p| p.vivid())
+        } else {
+            None
+        };
+        let neutral = Rgb(190, 196, 206);
+        let base = self.o().color
+            .or(pal.map(|(p, _)| vivid(p)))
+            .or_else(|| if self.music() { self.m.color.map(vivid) } else { wall_color.map(vivid) })
+            .unwrap_or(neutral);
+        let to = cover::readable(base, BLACK);
+        let secondary = if self.o().color.is_some() { None } else { pal.and_then(|(_, s)| s).map(|c| cover::readable(vivid(c), BLACK)) };
+        (self.from, self.to, self.to_secondary, self.fade) = (self.c.a, to, secondary, if still { 1.0 } else { 0.0 });
+        if still || secondary.is_some() || !self.music() { self.c = Colors::of_with(to, secondary); self.dirty.colors = true }
         self.ring = None;
     }
 
@@ -178,7 +952,7 @@ impl Scene {
             Scenery::Image => Pic::file(&o.file, wide),
             // como o WinRust: destaque do Windows, slides ou arquivo apagado
             Scenery::Original => reg(w!("Control Panel\\Desktop"), w!("WallPaper")).and_then(|f| Pic::file(&f, wide)).or_else(|| Pic::file(&format!("{}\\Microsoft\\Windows\\Themes\\TranscodedWallpaper", std::env::var("APPDATA").unwrap_or_default()), wide)),
-            Scenery::Cover => self.m.cover.as_ref().map(|c| c.small(64).blur()),
+            Scenery::Cover => self.online_pic.as_ref().or(self.m.cover.as_deref()).map(|c| c.small(64).blur()),
             Scenery::Land => None,
         };
         let img = match img { Some(i) if o.blur > 0 && matches!(o.scenery, Scenery::Image | Scenery::Original) => Some(i.wide((640.0 - 5.6 * o.blur as f64) as usize).blur()), i => i };
@@ -312,6 +1086,8 @@ impl Scene {
             let high = |t: &Option<Text>, n: f64| t.as_ref().map_or(n, |t| t.height());
             let y = PAD + high(&state, 28.0);
             g.rect(rc(PAD, PAD + (high(&state, 28.0) - 15.0) / 2.0 + 4.0, 11.0, 11.0), 5.5, Rgb(61, 220, 132), if self.m.playing { 1.0 } else { 0.3 });
+            let label = g.words("♫ ≡", &self.face, 21.0, 600, None, 60.0, 1.0);
+            g.write(&label, PAD + 385.0, PAD, if self.lyrics { self.c.a } else { WHITE }, if self.lyrics { 1.0 } else { SOFT }, true);
             g.write(&state, PAD + 22.0, PAD, WHITE, SOFT, false);
             g.write(&title, PAD, y + 2.0, WHITE, 1.0, false);
             g.write(&artist, PAD, y + 2.0 + high(&title, 58.0), WHITE, SOFT, false);
@@ -336,7 +1112,8 @@ impl Scene {
 
     fn paint_bar(&self, gpu: &Gpu, p: &Panel) {
         let (m, a) = (&self.m, self.c.a);
-        gpu.paint(&p.bar, |g| for (hit, x, size) in BUTTONS {
+        gpu.paint(&p.bar, |g| {
+            for (hit, x, size) in BUTTONS {
             let i = &self.shapes.icons;
             let (on, can) = state(m, hit);
             let (hot, o) = (self.hot == hit, if can { 1.0 } else { 0.35 });
@@ -363,20 +1140,40 @@ impl Scene {
                 Hit::Next => icon(4, 28.0, true),
                 _ => { icon(5, 28.0, false); if m.repeat == Repeat::One { icon(6, 28.0, false) } }
             }
+            }
         });
     }
 
     fn paint_clock(&mut self, gpu: &Gpu) -> Result<()> {
         let k = self.k * self.o().clock_size as f64 / 100.0;
         let right = matches!(self.o().clock, Corner::LowRight | Corner::TopRight);
-        let hour = gpu.g.words(&self.clock_text[0], &self.face, 72.0, 300, Some(76.0), 1e4, 1.0);
-        let day = gpu.g.words(&self.clock_text[1], &self.face, 20.0, 400, None, 1e4, 1.0);
+        let hour = gpu.g.words(&self.clock_text[0], &self.face, 78.0, 700, Some(82.0), 1e4, 1.0);
+        let day = gpu.g.words(&self.clock_text[1], &self.face, 20.0, 600, None, 1e4, 1.0);
         let (a, b) = (hour.as_ref().map_or(0.0, |t| t.width), day.as_ref().map_or(0.0, |t| t.width));
-        let (w, h) = (a.max(b), 76.0 + day.as_ref().map_or(27.0, |t| t.height()));
+        let (w, h) = (a.max(b) + 32.0, 96.0 + day.as_ref().map_or(27.0, |t| t.height()));
+        let hx = if right { w - 16.0 - a } else { 12.0 };
+        let dx = if right { w - 16.0 - b } else { 12.0 };
+        let accent = self.c.a;
+        let warm = self.c.warm;
+        let dark = self.c.d;
         if self.clock.as_ref().is_none_or(|c| (c.1, c.2) != (w, h)) { self.clock = Some((gpu.sprite(w, h, k, false)?, w, h)) }
         gpu.paint(&self.clock.as_ref().unwrap().0, |g| {
-            g.write(&hour, if right { w - a } else { 0.0 }, 0.0, WHITE, 1.0, true);
-            g.write(&day, if right { w - b } else { 0.0 }, 76.0, WHITE, SOFT, true);
+            // Vivid cover-matched glow halo behind the 3D clock
+            for (d, alpha) in [(9.0, 0.14), (5.5, 0.22), (2.5, 0.34)] {
+                g.write(&hour, hx - d, 6.0, accent, alpha, true);
+                g.write(&hour, hx + d, 6.0, warm, alpha, true);
+                g.write(&hour, hx, 6.0 - d, accent, alpha, true);
+                g.write(&hour, hx, 6.0 + d, warm, alpha, true);
+            }
+            // Real multi-layer 3D extrusion matching the title style & cover colors
+            for step in (1..=6).rev() {
+                let s = step as f64 * 1.15;
+                let col = mix(warm, dark, step as f64 / 7.0);
+                g.write(&hour, hx + s, 6.0 + s * 1.25, col, 0.92, true);
+            }
+            g.write(&hour, hx, 6.0, WHITE, 1.0, true);
+            g.write(&day, dx + 1.5, 92.5, dark, 0.7, true);
+            g.write(&day, dx, 91.0, warm, 0.95, true);
         });
         Ok(())
     }
@@ -388,18 +1185,40 @@ impl Scene {
         let first = !std::mem::replace(&mut self.seen, true);
         let key = |m: &Snap| (m.playing, m.shuffle, m.repeat, m.can_shuffle, m.can_repeat, m.can_prev, m.can_next);
         if first || key(&m) != key(&self.m) { self.dirty.bar = true }
+        let keep_art = same_release(&self.m,&m);
         self.m = m;
         self.dirty.any = true;
         self.show_state();
-        self.show_time();
-        let id = format!("{}\n{}", self.m.title, self.m.artist);
+        let id = format!("{}\n{}\n{}", self.m.title, self.m.artist, self.m.album);
         let song = id != self.track;
-        if !song && self.shown == self.m.track { return }
+        if !keep_art {
+            self.motion_rx = None; self.motion_failed = false;
+            self.motion_start = None; self.motion_player.show(gpu,None);
+            self.art_rx = None;
+            self.online_pic = None;
+            self.art_asked = false;
+        }
+        if song {
+            self.fetch = None;
+            self.requested = false;
+            self.verse = None;
+            self.verse_hover = None; self.verse_hover_boxes.clear(); self.verse_hits.clear(); self.verse_heights.clear();
+            self.verse_candidates.clear(); self.verse_selected = None; self.verse_duration = -1; self.backing.clear(); self.opposite.clear(); self.lines.clear();
+
+            self.scroll_head = 0;
+            self.scroll_rows = 0.0;
+            self.shift = 0.0;
+            self.line = 0;
+            self.word = None;
+            self.advance_ms = 0;
+        }
+        self.show_time();
+        if keep_art && !song && self.shown == self.m.track { return }
         (self.track, self.shown) = (id, self.m.track);
         self.dirty.text = true;
         if song { self.spin_to += 180.0; if still { self.spin = self.spin_to } }
         let f = (self.spin_to / 180.0).round() as usize % 2;
-        self.faces[f] = self.m.cover.as_ref().and_then(|c| gpu.picture(c).ok());
+        self.faces[f] = self.online_pic.as_ref().or(self.m.cover.as_deref()).and_then(|c| gpu.picture(c).ok());
         self.recolor(still);
         if song { self.make_word() }
         if self.o().scenery == Scenery::Cover { self.scenery(gpu) }
@@ -413,8 +1232,80 @@ impl Scene {
 
     pub fn toast(&mut self, text: String) { self.toast = Some((text, Instant::now() + Duration::from_millis(1500))); self.show_state() }
 
+    fn verse_position(&self) -> i64 {
+        lyric_position((self.m.part()*self.m.end as f64) as i64,self.m.end,self.advance_ms)
+    }
+
+    pub fn adjust_sync(&mut self, direction: i32) -> bool {
+        if !self.lyrics || self.lines.is_empty() { return false }
+        self.advance_ms = (self.advance_ms+direction.signum()*50).clamp(-5000,5000);
+        self.dirty.any = true;
+        self.show_time();
+        self.toast(format!("Lyrics {:+} ms",self.advance_ms));
+        true
+    }
+
     pub fn show_time(&mut self) {
+        let want_lyrics = crate::settings::text("lyrics").as_deref() == Some("sim");
+        if want_lyrics != self.lyrics {
+            self.lyrics = want_lyrics;
+            if self.lyrics && self.lines.is_empty() && self.fetch.is_none() { self.requested = false }
+            self.dirty.any = true;
+        }
+        let want_motion = crate::settings::text("art_motion").as_deref() == Some("sim");
+        if want_motion != self.animate {
+            self.animate = want_motion;
+            self.dirty.any = true;
+        }
         let part = self.m.part();
+        let pos = self.verse_position();
+        if self.lyrics && self.music() && self.m.spotify() && !self.requested && self.lines.is_empty() && !self.m.title.is_empty() && !self.m.artist.is_empty() {
+            self.requested = true;
+            self.fetch = Some(request_verses(&self.m));
+        }
+        let mut changed = self.verse_duration != self.m.end;
+        self.verse_duration = self.m.end;
+        let mut finished = false;
+        if let Some(rx) = &self.fetch {
+            let mut done = false;
+            loop {
+                match rx.try_recv() {
+                    Ok(candidate) => {
+                        // Each provider is bounded; retain alternatives for late or corrected duration metadata.
+                        if self.verse_candidates.len() < 200 {
+                            self.verse_candidates.push(candidate);
+                            changed = true;
+                        }
+                    },
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => { done = true; break }
+                }
+            }
+            if done { self.fetch = None; finished = true; }
+        }
+        if changed {
+            let selected = choose_verse(&self.verse_candidates,self.m.end as f64/1e7).map(|(i,_)|i);
+            if selected != self.verse_selected {
+                self.verse_selected = selected;
+                self.verse_hover = None; self.verse_hover_boxes.clear(); self.verse_hits.clear(); self.verse_heights.clear();
+                let rows = selected.map(|i| add_interludes(self.verse_candidates[i].vocals.clone())).unwrap_or_default();
+                self.backing = rows.backing;
+                self.opposite = rows.opposite;
+                self.lines = rows.rows;
+                self.word_tick = -1;
+                self.dirty.any = true;
+                if !self.lines.is_empty() {
+                    let is_word = self.lines.iter().any(|(_, s)| timed_words(s).iter().filter(|w| !w.1.trim().is_empty()).count() >= 2);
+                    self.toast(if is_word { "Lyrics · word sync" } else { "Lyrics · line sync" }.into());
+                }
+            }
+        }
+        if finished && self.lyrics && self.lines.is_empty() { self.toast("No synced lyrics".into()) }
+        let line = self.lines.partition_point(|l| l.0 <= pos);
+        if self.lyrics && self.line != line {
+            self.line = line;
+            self.dirty.any = true;
+        }
         let time = [media::clock((self.m.end as f64 * part) as i64), media::clock(self.m.end)];
         let done = (440.0 * part * 2.0).round() / 2.0;
         if time != self.time || done != self.done { (self.time, self.done, self.dirty.seek) = (time, done, true) }
@@ -438,6 +1329,23 @@ impl Scene {
 
     /// Um quadro. mx e my vao de -1 a 1; force 0 = parado. Sem musica, tudo assenta e o desenho para de gastar.
     pub fn step(&mut self, dt: f64, mx: f64, my: f64, force: f64, beat: f64, covered: bool) {
+        if self.lyrics && !self.lines.is_empty() {
+            let pos = self.verse_position();
+            let position = self.lines.partition_point(|r| r.0 <= pos);
+            if position != self.line { self.line = position; self.dirty.any = true }
+            let state = scroll_focus(&self.lines,position,pos);
+            if state != (self.scroll_head,self.scroll_rows,self.shift) {
+                (self.scroll_head,self.scroll_rows,self.shift) = state;
+                self.dirty.any = true;
+            }
+            let in_transition = self.line > 0 && pos.saturating_sub(self.lines[self.line-1].0) < 6_500_000;
+            let overlapping_backing = self.lines[..self.line].iter().enumerate().rev().take(6)
+                .any(|(i,row)| self.backing.get(i).copied().unwrap_or(false) && timed_background_active(&row.1,pos));
+            if in_transition || overlapping_backing || self.line > 0 && self.lines[voice_group(&self.lines,self.line)..self.line].iter().any(|r| r.1.trim_start().starts_with('<') || r.1.trim().is_empty()) {
+                let tick = pos / 330000;
+                if tick != self.word_tick { self.word_tick = tick; self.dirty.any = true }
+            }
+        }
         let near = |v: f64, to: f64, by: f64| if (to - v).abs() < 0.0008 { to } else { v + (to - v) * by };
         let on = |v: f64| if force > 0.0 { v } else { 0.0 };
         let soft = |s: f64| 1.0 - (-dt * s).exp();
@@ -452,10 +1360,10 @@ impl Scene {
         self.tilt = (self.y * 2.6 * force + (t * 0.27).cos() * 0.8 * sway, self.x * 3.6 * force + (t * 0.32).sin() * 1.3 * sway);
         self.float = (t * 0.55).sin() * 5.0 * sway;
         self.turn = 34.0 + self.spin + (t * 0.45).sin() * 4.0 * sway;
-        self.lift = ((t * 0.7 + 1.0).sin() * 4.0 * sway, (self.spin * PI / 180.0).sin().abs() * 95.0); // sobe ao girar, para nao entrar no painel
+        self.lift = ((t * 0.7 + 1.0).sin() * 4.0 * sway, (self.spin * PI / 180.0).sin().abs() * 95.0);
         if self.fade < 1.0 {
             self.fade = (self.fade + dt * 1.6).min(1.0);
-            self.c = Colors::of(mix(self.from, self.to, self.fade));
+            self.c = Colors::of_with(mix(self.from, self.to, self.fade), self.to_secondary);
             self.dirty.colors = true;
         }
         self.pulse = if self.has_fx() && force > 0.0 { beat * (0.6 + force * 0.3).min(1.0) * self.o().beat as f64 / 100.0 } else { 0.0 };
@@ -469,7 +1377,7 @@ impl Scene {
     fn prepare(&mut self, gpu: &Gpu) -> Result<()> {
         self.next_word(gpu);
         let d = std::mem::take(&mut self.dirty);
-        if self.o().clock == Corner::Hidden { self.clock = None } else if d.clock || self.clock.is_none() { self.paint_clock(gpu)? }
+        if self.o().clock == Corner::Hidden { self.clock = None } else if d.clock || d.colors || self.clock.is_none() { self.paint_clock(gpu)? }
         if self.mode == Mode::Land && (d.colors || self.sky.is_none()) { self.paint_land(gpu)? }
         if self.music() && self.has_fx() {
             if self.o().orbs && (d.colors || self.orb.is_none()) { self.paint_orb(gpu)? }
@@ -509,10 +1417,290 @@ impl Scene {
     }
 
     /// false quando nada mudou desde o ultimo quadro: nada a mostrar.
-    pub fn draw(&mut self, gpu: &Gpu, cover: Cover, clip_new: bool) -> Result<bool> {
-        let covers = match &cover { Cover::None => 0.0, Cover::Clip(_, a) => 1.0 + a, Cover::Behind => 3.0 };
+    pub fn draw(&mut self, gpu: &Gpu, cover: Cover, _background_video: Option<&Tex>, clip_new: bool) -> Result<bool> {
+        let covers = match &cover { Cover::None => 0.0, Cover::Clip(_, a) => 1.0 + a, Cover::Behind => 3.0, Cover::Wallpaper => 4.0 };
+        if self.animate && self.has_panel() && !self.art_asked && self.m.spotify() && !self.m.album_by().is_empty() && !self.m.title.is_empty() {
+            let (tx,rx) = channel();
+            self.art_asked = true;
+            self.motion_failed = false;
+            self.toast("Motion artwork · searching".into());
+            self.art_rx = Some(rx);
+            let (motion, answer) = channel();
+            self.motion_rx = Some(answer);
+            let primary = motion.clone();
+            let current = self.m.clone();
+            let _ = std::thread::Builder::new().spawn(move || {
+                unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED); }
+                let failure = primary.clone();
+                if crate::clip::apple_album_motion(current.album_by(),&current.album,primary).is_err() {
+                    let _ = failure.send(crate::clip::MotionEvent::SourceUnavailable);
+                }
+            });
+            let m = self.m.clone();
+            let _ = std::thread::Builder::new().spawn(move || {
+                unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED); }
+                let _ = tx.send(crate::clip::artwork(&m.title,&m.artist,&m.album,m.cover.is_some(),motion).ok());
+            });
+        }
+        if self.motion_player.image().is_some() {
+            if self.motion_start.is_some() { self.toast("Animated artwork ON".into()); }
+            self.motion_start = None;
+            // Keep the other providers' queued candidates. If this animation
+            // later fails, the next one can be tried without a new track change.
+        } else if self.motion_start.is_some_and(|t| t.elapsed() > Duration::from_secs(4) || !self.motion_player.loading_or_playing()) {
+            self.motion_player.show(gpu,None);
+            self.motion_start = None;
+            self.motion_failed = true;
+        }
+        if self.animate && !self.motion_player.loading_or_playing() && let Some(rx) = &self.motion_rx {
+            match rx.try_recv() {
+                Ok(crate::clip::MotionEvent::Url(url)) => {
+                    // A failed player keeps its old URL. Reset it only when a
+                    // provider supplies another candidate, not on every frame.
+                    self.motion_player.show(gpu,None);
+                    self.motion_player.show(gpu,Some(url));
+                    self.motion_start = Some(Instant::now());
+                }
+                Ok(crate::clip::MotionEvent::SourceUnavailable) => self.motion_failed = true,
+                Err(TryRecvError::Disconnected) => {
+                    self.motion_rx = None;
+                    self.toast(if self.motion_failed { "Motion source unavailable" } else { "No motion artwork" }.into());
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(rx) = &self.art_rx && let Ok(pic) = rx.try_recv() {
+            self.art_rx = None;
+            if self.animate && let Some(pic) = pic && let Ok(tex) = gpu.picture(&pic) {
+                self.online_pic = Some(pic);
+                let f = (self.spin_to / 180.0).round() as usize % 2;
+                self.faces[f] = Some(tex);
+                self.recolor(false);
+                if self.o().scenery == Scenery::Cover { self.scenery(gpu) }
+                self.dirty.any = true;
+            }
+        }
         let still = self.dirty.any || self.dirty.colors || self.dirty.text || self.dirty.seek || self.dirty.bar || self.dirty.clock;
         let now: Vec<f32> = [self.x, self.y, if self.live > 0.0 { self.t } else { 0.0 }, self.live, self.spin, self.fade, self.veil, self.pulse, self.amp, self.age.min(0.95), covers].map(|v| v as f32).to_vec();
+        let loading_lyrics = self.lyrics && self.m.spotify() && self.fetch.is_some() && self.lines.is_empty() && self.music();
+        let singing = self.lyrics && self.m.spotify() && !self.lines.is_empty() && self.music();
+        if loading_lyrics {
+            if self.verse.is_none() { self.verse = Some(gpu.sprite(1200.0, 900.0, self.k, false)?) }
+            let pulse = 0.06 + 0.05 * (self.t * 3.2).sin().abs();
+            gpu.paint(self.verse.as_ref().unwrap(), |g| {
+                for (row, (w, off)) in [(680.0, 0.0), (540.0, 0.6), (760.0, 1.2), (610.0, 1.8), (480.0, 2.4)].into_iter().enumerate() {
+                    let a = (pulse + 0.03 * (self.t * 3.2 - off).sin().max(0.0)).min(0.18);
+                    g.rect(rc(40.0, 240.0 + row as f64 * 92.0, w, 40.0), 14.0, WHITE, a);
+                }
+            });
+        }
+        if singing && (self.dirty.any || self.verse.is_none()) {
+            if self.verse.is_none() { self.verse = Some(gpu.sprite(1200.0, 900.0, self.k, false)?) }
+            let pos = self.verse_position() as f64;
+            let lead = self.scroll_head;
+            let first = self.line.saturating_sub(6).min(lead);
+            let last = (self.line+6).min(self.lines.len());
+            let mut offsets = vec![0.0];
+            self.verse_heights.resize(self.lines.len(),None);
+            let is_bg = |index:usize| self.backing.get(index).copied().unwrap_or(false);
+            let reveal = |i:usize| {
+                let row = &self.lines[i];
+                let words = timed_words(&row.1);
+                let begin = words.first().map_or(row.0,|word|word.0);
+                let end = words.last().filter(|word|word.1.is_empty()).map_or_else(
+                    || self.lines.get(voice_group_end(&self.lines,i)).map_or(self.m.end,|r|r.0),
+                    |word|word.0);
+                backing_visibility(begin,end,pos as i64)
+            };
+            for (index,(row,slot)) in self.lines[first..last].iter().zip(&mut self.verse_heights[first..last]).enumerate() {
+                let height = slot.get_or_insert_with(|| {
+                let w = timed_words(&row.1);
+                let double = if w.is_empty() {
+                    gpu.g.words(&row.1,&self.face,50.0,700,Some(59.09),1120.0,2.0).is_some_and(|t|t.height()>65.0)
+                } else {
+                    let widths: Vec<_> = w.iter().map(|z| gpu.g.words(z.1,&self.face,50.0,700,None,10000.0,1.0).map_or(0.0,|t|t.width)).collect();
+                    wrap_vocals(&w,&widths).last().is_some_and(|z|z.1>0)
+                };
+                    if is_bg(first+index) { if double { 122.0 } else { 78.0 } }
+                    else if is_bg(first+index+1) { if double { 126.0 } else { 66.0 } }
+                    else if double { 180.0 } else { 120.0 }
+                });
+                let i = first+index;
+                let h = if is_bg(i) { *height*reveal(i).0 }
+                    else if is_bg(i+1) && self.lines[i+1].0 == row.0 { *height + 54.0*(1.0-reveal(i).0) }
+                    else { *height };
+                offsets.push(offsets.last().copied().unwrap()+h);
+            }
+            let at = |i:usize| offsets[i.saturating_sub(first).min(offsets.len()-1)];
+            let advance = at(lead)-at(lead.saturating_sub(self.scroll_rows as usize));
+            let mut hits = Vec::new();
+            let mut hover_boxes = Vec::new();
+            gpu.paint(self.verse.as_ref().unwrap(), |g| {
+                for i in first..last {
+                    let rel = i as f64 - lead as f64;
+                    let lag = rel.abs().min(4.0)*0.045;
+                    let progress = ((1.0-self.shift-lag)/(1.0-lag)).clamp(0.0,1.0);
+                    let y = 397.0 + at(i)-at(lead) + advance*(1.0-lyric_ease(progress));
+                    let row = &self.lines[i];
+                    let focus_scale = bloom_scale(&self.lines,i,pos as i64);
+                    let words = timed_words(&row.1);
+                    let rtl = if words.is_empty() { verse_rtl(&row.1) } else { words.iter().find(|w| w.1.chars().any(char::is_alphabetic)).is_some_and(|w|verse_rtl(w.1)) };
+                    let bg = is_bg(i);
+                    let active = i >= voice_group(&self.lines,self.line) && i < self.line
+                        || bg && timed_background_active(&row.1,pos as i64);
+                    let paired = !bg && i > 0 && self.lines[i-1].0 == row.0;
+                    let opposite = paired || self.opposite.get(i).copied().unwrap_or(false);
+                    let (open,brightness) = if bg { reveal(i) } else { (1.0,1.0) };
+                    if brightness <= 0.001 { continue }
+                    let y = y - 21.0*(1.0-open);
+                    let font = if bg { 35.0*(0.8+0.2*open) } else { 50.0 };
+                    let leading = font*1.20;
+                    let visual = if bg { rel-1.0 } else { rel };
+                    let next_stop = self.lines.get(voice_group_end(&self.lines,i)).map_or(self.m.end,|n| n.0);
+                    let stop = if bg { words.last().filter(|word|word.1.is_empty()).map_or(next_stop,|word|word.0.min(self.m.end)) } else { next_stop };
+                    if row.1.trim().is_empty() {
+                        if active && let Some(next) = self.lines.get(i+1) && next.0-row.0 >= INSTRUMENTAL_MIN {
+                            let (group,visibility) = dot_group((pos-row.0 as f64)/1e7,(next.0-row.0) as f64/1e7);
+                            if visibility<=0.0 { continue }
+                            let fraction = ((pos-row.0 as f64)/(next.0-row.0) as f64).clamp(0.0,1.0);
+                            for j in 0..3 {
+                                let (scale,lift,opacity) = interlude_dot(fraction,j);
+                                let d = 19.0*scale*group;
+                                g.rect(rc(40.0+38.0*j as f64-d*0.5,y+30.0+lift*50.0-d*0.5,d,d),d*0.5,WHITE,opacity*visibility);
+                            }
+                        }
+                        continue
+                    }
+                    if active && brightness >= 0.98 && !words.is_empty() && words[0].0 >= row.0 && words.last().unwrap().0 <= stop {
+                        let measure = |v: &str| g.words(v,&self.face,font,700,None,10000.0,1.0);
+                        let widths: Vec<_> = words.iter().map(|w| measure(w.1).map_or(0.0, |t| t.width)).collect();
+                        let layout = wrap_vocals(&words,&widths);
+                        if layout.last().is_some_and(|v| v.1 < 2) && widths.iter().all(|w| *w <= 1120.0) {
+                            let mut extent = [0.0f64;2];
+                            for (&(x,n),width) in layout.iter().zip(&widths) { extent[n]=x+width; }
+                            if rtl {
+                                // Shape each complete run once so Arabic letters stay joined across timing boundaries.
+                                for n in 0..=layout.last().unwrap().1 {
+                                    let start = layout.partition_point(|p| p.1<n);
+                                    let limit = layout.partition_point(|p| p.1<=n);
+                                    let run: String = words[start..limit].iter().map(|w| w.1).collect();
+                                    let span = extent[n].ceil()+4.0;
+                                    let x = if opposite { 40.0 } else { 1160.0-span };
+                                    let y = y + n as f64*leading;
+                                    let text = g.words(&run,&self.face,font,700,None,span,1.0);
+                                    let Some(shape) = text.as_ref() else { continue };
+                                    shape.lyric_rtl();
+
+                                    let mut unit = 0u32;
+                                    for j in start..limit {
+                                        let (stamp,part) = words[j];
+                                        let from = shape.caret_x(unit).unwrap_or(span);
+                                        unit += part.encode_utf16().count() as u32;
+                                        if part.is_empty() { continue }
+                                        let to = shape.caret_x(unit).unwrap_or(0.0);
+                                        let end = words.get(j+1).map(|w| w.0).unwrap_or(stop);
+                                        let f = ((pos-stamp as f64)/(end-stamp).max(1) as f64).clamp(0.0,1.0);
+                                        let edge = to;
+                                        hits.push((x+from.min(to),y,(from-to).abs(),leading,stamp));
+                                        g.clip(rc(x+from.min(edge),y,(from-edge).abs(),80.0),|| {
+                                            for d in [1.0,2.0,4.0] {
+                                                g.write(&text,x,y-d,WHITE,0.07*vocal_glow(f),false);
+                                                g.write(&text,x,y+d,WHITE,0.07*vocal_glow(f),false);
+                                            }
+                                            g.lyric_sweep(&text,x,y,from,to,f,font,false)
+                                        });
+                                    }
+                                }
+                                continue
+                            }
+                            for (j,(stamp,v)) in words.iter().enumerate() {
+                                let (offset,n) = layout[j];
+                                let y = y + n as f64*leading;
+                                let (x,_) = lyric_bounds(opposite,rtl,extent[n],offset,widths[j],1.0);
+                                if !v.is_empty() { hits.push((x,y,widths[j],leading,*stamp)); }
+                                let end = words.get(j+1).map(|w| w.0).unwrap_or(stop);
+                                let f = ((pos - *stamp as f64)/(end-stamp).max(1) as f64).clamp(0.0,1.0);
+                                let (scale,lift) = vocal_pose(f);
+                                // Emphasize sustained syllables with a smooth per-letter wave.
+                                let letters = v.chars().count();
+                                if letters > 1 && letters <= 24 && end-stamp >= 8_000_000 && v.chars().all(|c| c.is_ascii() || ('À'..='ÿ').contains(&c)) {
+                                    let natural = v.chars().map(|ch| measure(&ch.to_string()).map_or(0.0,|t|t.width)).sum::<f64>();
+                                    let ratio = widths[j]/natural.max(1.0);
+                                    let mut cursor = x;
+                                    for (idx,ch) in v.chars().enumerate() {
+                                        let local = (f*letters as f64-idx as f64).clamp(0.0,1.0);
+                                        let wave = (local * std::f64::consts::PI).sin();
+                                        let bump = 1.0 + 0.14 * wave;
+                                        let label = ch.to_string();
+                                        let width = measure(&label).map_or(0.0,|t|t.width);
+                                        let glyph = g.words(&label,&self.face,font*bump,700,None,10000.0,1.0);
+                                        let offset = -0.025 * wave;
+                                        let top = y + font*(0.8*(1.0-bump)+offset);
+                                        let glow = vocal_glow(local);
+                                        for d in [1.0,2.0,4.0] {
+                                            g.write(&glyph,cursor,top-d,WHITE,0.075*glow,true);
+                                            g.write(&glyph,cursor,top+d,WHITE,0.075*glow,true);
+                                        }
+                                        g.lyric_sweep(&glyph,cursor,top,0.0,width*bump,local,font*bump,true);
+                                        cursor += width*ratio;
+                                    }
+
+                                    continue
+                                }
+                                let size = font*scale;
+                                let text = g.words(v,&self.face,size,700,None,10000.0,1.0);
+                                let y = y + lift*font + (font-size)*0.8;
+                                { let x = x + widths[j]*(1.0-scale)*0.5;
+                                let glow = vocal_glow(f);
+                                if glow > 0.0 {
+                                    for d in [1.0,2.0,4.0] {
+                                        g.write(&text,x,y-d,WHITE,0.07*glow,true);
+                                        g.write(&text,x,y+d,WHITE,0.07*glow,true);
+                                    }
+                                }
+                                g.lyric_sweep(&text,x,y,0.0,widths[j]*scale,f,size,true);
+                                }
+
+                            }
+                            continue
+                        }
+                    }
+                    let clean = if words.is_empty() { row.1.clone() } else { words.iter().map(|w| w.1).collect() };
+
+                    // Inactive line opacity scales smoothly away from the active row.
+                    let fade = lyric_ease(progress);
+                    let distance = (visual-f64::from(u8::from(paired))+self.scroll_rows*(1.0-fade)).abs();
+                    let opacity = if bg { 0.34 } else if rel < 0.0 { 0.46 } else { 0.52 };
+                    // Hovered lines render at full opacity without blur.
+                    let hovered = self.verse_hover == Some(i);
+                    let alpha = if hovered { brightness } else { brightness*(opacity + (1.0-opacity)*(1.0-distance).max(0.0)) * (1.0-(distance/4.5).powi(2)).max(0.0) };
+                    let text = g.words(&clean,&self.face,font*focus_scale,700,Some(leading*focus_scale),1120.0,2.0);
+                    if rtl && let Some(t) = &text { t.lyric_rtl() }
+                    let width = text.as_ref().map_or(0.0,|t|t.width).min(1120.0);
+                    let visible_left = if opposite ^ rtl { 1160.0-width } else { 40.0 };
+                    // RTL text is drawn at the right edge of its fixed-width layout.
+                    let left = if rtl { visible_left - (1120.0-width) } else { visible_left };
+                    if alpha > 0.06 && let Some(t) = &text {
+                        hover_boxes.push((visible_left,y,width,t.height(),i));
+                        hits.push((visible_left,y,width,t.height(),words.first().map_or(row.0,|w|w.0)));
+                    }
+                    let blur = if hovered { 0.0 } else { (distance-1.0).max(0.0)*1.25 };
+                    if blur > 0.05 && g.lyric_blur(&text,left,y,alpha,blur).is_ok() { continue }
+                    if active && !bg {
+                        for d in [1.5, 3.0, 5.0] {
+                            let a = 0.055;
+                            g.write(&text, left - d, y, WHITE, a, false);
+                            g.write(&text, left + d, y, WHITE, a, false);
+                            g.write(&text, left, y - d, WHITE, a, false);
+                            g.write(&text, left, y + d, WHITE, a, false);
+                        }
+                    }
+                    g.write(&text,left,y,WHITE,alpha,false);
+                }
+            });
+            self.verse_hover_boxes = hover_boxes;
+            self.verse_hits = hits;
+        }
         self.prepare(gpu)?;
         if !still && !clip_new && now == self.last && self.age >= 0.95 { return Ok(false) }
         self.last = now;
@@ -532,9 +1720,9 @@ impl Scene {
         };
         let smoke = o.clip_smoke as f64 / 100.0 * self.veil;
         // as duas usam o mesmo alvo pequeno: a do fundo entra na tela antes de a outra ser desenhada
-        let hidden = matches!(cover, Cover::Behind) || matches!(cover, Cover::Clip(_, a) if a >= 1.0);
+        let hidden = matches!(cover, Cover::Behind | Cover::Wallpaper) || matches!(cover, Cover::Clip(_, a) if a >= 1.0);
         let under = match self.mode { _ if hidden => None, Mode::Smoke => Some(small(Fx::Smoke, None, 1.0)), Mode::Liquid => Some(small(Fx::Liquid, self.image.as_ref().map(|i| &i.0.srv), 2.0 / 3.0)), _ => None };
-        gpu.begin(None, Some(if matches!(cover, Cover::Behind) { [0.0; 4] } else { [0.0, 0.0, 0.0, 1.0] }), None);
+        gpu.begin(None, Some(if matches!(cover, Cover::Behind | Cover::Wallpaper) { [0.0; 4] } else { [0.0, 0.0, 0.0, 1.0] }), None);
         let (dx, dy) = (-self.x * f, -self.y * 0.45 * f);
         if !hidden {
             if let Some(uv) = under { img(&self.low.tex, &full(uv), 1.0) }
@@ -549,6 +1737,46 @@ impl Scene {
                 _ => {}
             }
             if o.dim > 0 { gpu.draw(Fx::Flat, None, &full([1.0, 1.0]), &Const { cold: [0.0; 4], ..k(o.dim as f64 / 100.0) }, true) }
+        }
+        if matches!(cover,Cover::Wallpaper) && o.dim > 0 {
+            gpu.draw(Fx::Flat,None,&full([1.0,1.0]),&Const { cold:[0.0;4], ..k(o.dim as f64/100.0) },true);
+        }
+        // Native 3D Music Tunnel: opt-in (off by default), Spotify only when no video clip is playing.
+        let tunnel_on = !matches!(cover, Cover::Behind | Cover::Clip(..))
+            && self.m.playing
+            && self.music()
+            && self.m.spotify()
+            && crate::settings::text("music_tunnel").as_deref() == Some("sim");
+        if tunnel_on {
+            let face_idx = (self.spin_to / 180.0).round() as usize % 2;
+            if let Some(tex) = self.motion_player.image().map(|v| v.0).or(self.faces[face_idx].as_ref()) {
+                // Opaque backing while the Music Tunnel plays so the underlying wallpaper never bleeds through.
+                gpu.draw(Fx::Flat, None, &full([1.0, 1.0]), &Const { cold: f4(c.d), ..k(1.0) }, true);
+                let phase = (self.t * 0.18).fract();
+                let layers = 5usize;
+                let base_size = self.w.max(self.h) * 0.68;
+                let aspect = (tex.w as f64 / tex.h.max(1) as f64).clamp(0.5, 2.0);
+                let strength = if singing { 0.30 } else { 0.46 };
+                for i in 0..layers {
+                    let d = (i as f64 + phase) / layers as f64;
+                    let scale = 0.28 + d.powf(1.65) * 1.38 + self.pulse * 0.06 * d;
+                    let tw = base_size * scale * aspect.max(1.0);
+                    let th = base_size * scale / aspect.min(1.0);
+                    let fade_in = (d / 0.25).min(1.0);
+                    let fade_out = ((1.0 - d) / 0.30).min(1.0);
+                    let alpha = (fade_in * fade_out * strength).clamp(0.0, 1.0);
+                    let px = (self.w - tw) / 2.0 + dx * 20.0 * (1.0 - d);
+                    let py = (self.h - th) / 2.0 + dy * 14.0 * (1.0 - d);
+                    img(tex, &self.rect(px, py, tw, th, [1.0, 1.0]), alpha);
+                }
+                // Show the focal center cover behind the lyrics & 3D scene during the Music Tunnel.
+                // Keep sub-pixel coordinates (no `.round()`) so beat pulse and parallax glide smoothly.
+                let cs = self.h * 0.36 + self.pulse * 6.0;
+                let cx = (self.w - cs) / 2.0 + dx * 8.0;
+                let cy = (self.h - cs) / 2.0 + dy * 6.0;
+                gpu.draw(Fx::Flat, None, &self.rect(cx - 4.0, cy - 4.0, cs + 8.0, cs + 8.0, [1.0, 1.0]), &Const { cold: f4(c.edge), ..k(0.28) }, true);
+                img(tex, &self.rect(cx, cy, cs, cs, [1.0, 1.0]), if singing { 0.80 } else { 0.96 });
+            }
         }
         if let Cover::Clip(t, a) = &cover {
             let (w, h) = (t.w as f64, t.h as f64);
@@ -565,9 +1793,13 @@ impl Scene {
                 img(&self.low.tex, &full(uv), smoke);
             }
         }
-        if self.music() && self.has_fx() { self.draw_hero(gpu, &all) }
-        if let Some(p) = &self.panel { self.draw_panel(gpu, p, &all) }
-        if let Some((s, w, h)) = &self.clock {
+        if (singing || loading_lyrics) && let Some(s) = &self.verse {
+            let (x,top,scale) = self.verse_rect();
+            gpu.draw(Fx::Flat,None,&full([1.0,1.0]),&Const { cold:[0.0;4], ..k(0.20) },true);
+            img(&s.tex,&self.rect(x,top,1200.0*scale,900.0*scale,[1.0,1.0]),1.0);
+        } else if self.music() && self.has_fx() { self.draw_hero(gpu, &all) }
+        if let Some(p) = &self.panel { self.draw_panel(gpu, p, &all, self.motion_player.image().map(|v| v.0)) }
+        if !(singing || loading_lyrics) && let Some((s, w, h)) = &self.clock {
             let z = self.k * o.clock_size as f64 / 100.0;
             let (w, h, edge) = (w * z, h * z, 64.0 * self.k);
             let (right, low) = (matches!(o.clock, Corner::LowRight | Corner::TopRight), matches!(o.clock, Corner::LowRight | Corner::LowLeft));
@@ -611,7 +1843,7 @@ impl Scene {
         }
     }
 
-    fn draw_panel(&self, gpu: &Gpu, p: &Panel, all: &Const) {
+    fn draw_panel(&self, gpu: &Gpu, p: &Panel, all: &Const, art_video: Option<&Tex>) {
         // o bloco da capa primeiro, a parte, para as bordas sairem lisas
         let m = |q: P3| { let q = rot_y(rot_x(q, 3.0), self.turn); self.lean([q[0] * 0.86 - 244.0, q[1] * 0.86 + self.lift.0, q[2] * 0.86 + 60.0 + self.lift.1]) };
         let side = p.cube.tex.w as f64;
@@ -635,7 +1867,7 @@ impl Scene {
             tri.clear();
             let q = |p: (f64, f64)| v([p.0 * dir, p.1, 27.0 * dir], [0.5 + p.0 / 304.0, 0.5 - p.1 / 304.0]);
             for i in 0..n { let t = [q((0.0, 0.0)), q(rim[i]), q(rim[(i + 1) % n])]; if front(&t) { tri.extend(t) } }
-            let img = self.faces[f].as_ref();
+            let img = art_video.filter(|_| self.animate && f == (self.spin_to/180.0).round() as usize % 2).or(self.faces[f].as_ref());
             let cut = img.map_or([1.0, 1.0], |t| { let s = t.w.min(t.h) as f32; [s / t.w as f32, s / t.h as f32] });
             gpu.draw(Fx::Face, img.map(|t| &t.srv), &tri, &Const { mid: f4(self.c.d), k: [1.0, if img.is_some() { 1.0 } else { 0.0 }, cut[0], cut[1]], ..*all }, true);
         }
@@ -657,6 +1889,41 @@ impl Scene {
 
     // ---------- mouse ----------
 
+    pub fn toggle_at(&mut self, gpu: &Gpu, (x,y): (f64,f64)) -> bool {
+        let (u,v) = self.spot(198.0, 223.0, 60.0);
+        let (a,b) = self.spot(X + 407.0, 58.0, 52.0);
+        if (x-u).abs() < 130.0*self.p && (y-v).abs() < 132.0*self.p {
+            self.animate = !self.animate;
+            if !self.animate {
+                self.motion_rx = None;
+                self.motion_start = None; self.motion_player.show(gpu,None);
+                self.art_rx = None;
+                self.art_asked = false;
+                self.online_pic = None;
+                let f = (self.spin_to / 180.0).round() as usize % 2;
+                self.faces[f] = self.m.cover.as_ref().and_then(|c| gpu.picture(c).ok());
+                self.recolor(false);
+                if self.o().scenery == Scenery::Cover { self.scenery(gpu) }
+            }
+            self.dirty.any = true;
+            crate::settings::set("art_motion", Some(if self.animate { "sim" } else { "nao" }));
+            self.toast(if self.animate { "Motion artwork · searching".into() } else { "Motion artwork OFF".into() });
+        } else if (x-a).abs() < 23.0*self.p && (y-b).abs() < 30.0*self.p {
+            self.lyrics = !self.lyrics;
+            if self.lines.is_empty() && self.fetch.is_none() { self.requested = false }
+            crate::settings::set("lyrics", Some(if self.lyrics { "sim" } else { "nao" }));
+            self.dirty.text = true;
+            self.scroll_head = 0;
+            self.scroll_rows = 0.0;
+            self.shift = 0.0;
+            self.line = 0;
+            self.show_time();
+            self.dirty.any = true;
+            self.toast(if !self.lyrics { "Lyrics OFF" } else if self.lines.is_empty() { "Lyrics · Search" } else { "Lyrics ON" }.into());
+        } else { return false }
+        true
+    }
+
     fn button(&self, x: f64, y: f64) -> Hit {
         for (hit, bx, size) in BUTTONS {
             let (y0, y1) = (316.0 + 44.0 - size / 2.0, 316.0 + 44.0 + size / 2.0);
@@ -668,13 +1935,40 @@ impl Scene {
 
     /// true quando ha algo para clicar embaixo do ponteiro.
     pub fn hover(&mut self, p: Option<(f64, f64)>) -> bool {
+        let next = p.and_then(|v|self.verse_local(v)).and_then(|(u,v)| {
+            self.verse_hover_boxes.iter().rev().find(|&&(x,y,w,h,_)|u>=x && u<x+w && v>=y && v<y+h).map(|h| h.4)
+        });
+        if next != self.verse_hover { self.verse_hover = next; self.dirty.any = true; }
         let hit = p.map_or(Hit::None, |(x, y)| if self.has_panel() { self.button(x, y) } else { Hit::None });
         if hit != self.hot { (self.hot, self.dirty.bar) = (hit, true) }
         hit != Hit::None || p.is_some_and(|p| self.target(p).is_some())
     }
 
-    /// O que esta embaixo do ponteiro: um botao, a linha do tempo ou nada (arrastar o painel).
+    fn verse_rect(&self) -> (f64,f64,f64) {
+        fit_verses(self.w,self.h,self.has_panel().then(||self.area()))
+    }
+
+    // Hit-test pointer coordinates against rendered lyric bounds in texture space.
+    fn verse_local(&self, (x,y): (f64,f64)) -> Option<(f64,f64)> {
+        if !self.lyrics || !self.music() || self.lines.is_empty() || self.m.end <= 0 || !self.m.can_seek { return None }
+        let (l,t,r,b) = self.area();
+        if self.has_panel() && x>=l && x<=r && y>=t && y<=b { return None }
+        let (left,top,k) = self.verse_rect();
+        if k<=0.0 { return None }
+        let (u,v) = ((x-left)/k,(y-top)/k);
+        if !(0.0..1200.0).contains(&u) || !(0.0..900.0).contains(&v) { return None }
+        Some((u,v))
+    }
+
+    pub fn verse_target(&self, point: (f64,f64)) -> Option<Do> {
+        let (u,v) = self.verse_local(point)?;
+        let (_,_,_,_,stamp) = self.verse_hits.iter().rev().find(|&&(a,b,w,h,_)| u>=a && u<a+w && v>=b && v<b+h)?;
+        let ticks = stamp.saturating_sub(i64::from(self.advance_ms)*10_000).clamp(0,self.m.end);
+        Some(Do::Seek(ticks as f64/self.m.end as f64))
+    }
+
     pub fn target(&self, (x, y): (f64, f64)) -> Option<Do> {
+        if let Some(action) = self.verse_target((x,y)) { return Some(action) }
         match self.button(x, y) { Hit::Shuffle => return Some(Do::Shuffle), Hit::Prev => return Some(Do::Prev), Hit::Play => return Some(Do::Toggle), Hit::Next => return Some(Do::Next), Hit::Repeat => return Some(Do::Repeat), _ => {} }
         let (a, b) = (self.spot(X, 247.0, 40.0), self.spot(X + 440.0, 307.0, 40.0));
         (self.has_panel() && x >= a.0 && x <= b.0 && y >= a.1 && y <= b.1).then(|| Do::Seek((x - a.0) / (b.0 - a.0)))
@@ -705,4 +1999,371 @@ fn reg(key: PCWSTR, value: PCWSTR) -> Option<String> {
     let mut n = size_of_val(&b) as u32;
     unsafe { RegGetValueW(HKEY_CURRENT_USER, key, value, RRF_RT_REG_SZ, None, Some(b.as_mut_ptr() as _), Some(&mut n)).ok().ok()? };
     Some(String::from_utf16_lossy(&b[..b.iter().position(|c| *c == 0).unwrap_or(0)]))
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires Windows Direct3D and a desktop session"]
+fn render_lyric_frames() -> Result<()> {
+    unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None,windows::Win32::System::Com::COINIT_MULTITHREADED); }
+    let gpu = Gpu::new(1920,1080)?;
+    let blur_test = gpu.sprite(300.0,100.0,1.0,false)?;
+    let mut scene = Scene::new(&gpu)?;
+    let sample = |sigma: f64| -> Result<(usize,u8)> {
+        let mut painted = false;
+        gpu.paint(&blur_test,|g| {
+            let t = g.words("Test","Segoe UI",40.0,700,None,260.0,1.0);
+            painted = g.lyric_blur(&t,10.0,10.0,1.0,sigma).is_ok();
+        });
+        assert!(painted);
+        gpu.begin(None,Some([0.0;4]),None);
+        gpu.draw(Fx::Image,Some(&blur_test.tex.srv),&scene.rect(0.0,0.0,300.0,100.0,[1.0,1.0]),
+            &Const { cold:[0.0;4],hot:[0.0;4],mid:[0.0;4],t:[0.0;4],k:[1.0,0.0,0.0,0.0] },true);
+        let img = gpu.photo()?;
+        let channel = img.px.chunks_exact(4).map(|p|p[0]);
+        Ok((channel.clone().filter(|c| *c>4).count(),channel.max().unwrap()))
+    };
+    let sharp = sample(0.0)?;
+    let soft = sample(3.0)?;
+    assert!(sharp.0>100 && soft.0>sharp.0 && soft.1<sharp.1,"{sharp:?} {soft:?}");
+    scene.apply(&gpu,Design::load());
+    scene.move_to((960.0,540.0));
+    let rtl = gpu.g.words("العربية",&scene.face,50.0,700,None,1120.0,1.0).unwrap();
+    rtl.lyric_rtl();
+    assert!(rtl.caret_x(0).unwrap() > rtl.caret_x(2).unwrap());
+    assert!(rtl.caret_x(2).unwrap() > rtl.caret_x(7).unwrap());
+    scene.requested = true;
+    scene.animate = false;
+    scene.lyrics = true;
+    // Simulate results arriving before duration, then the player correcting metadata.
+    let mut unknown = Snap::visual_fixture(0);
+    unknown.end = 0;
+    scene.m = Arc::new(unknown);
+    let (early, answers) = channel();
+    scene.fetch = Some(answers);
+    let mut first: VerseCandidate = lyric_lines("[00:01]First\n[00:04]First again").into();
+    first.duration = 15.0;
+    let mut second: VerseCandidate = lyric_lines("[00:01]Second\n[00:04]Second again").into();
+    second.duration = 10.0;
+    early.send(first).unwrap();
+    early.send(second).unwrap();
+    drop(early);
+    scene.show_time();
+    assert_eq!(scene.lines[0].1,"First");
+    scene.m = Arc::new(Snap::visual_fixture(0));
+    scene.show_time();
+    assert_eq!(scene.lines[0].1,"Second");
+    let mut corrected = Snap::visual_fixture(0);
+    corrected.end = 150_000_000;
+    scene.m = Arc::new(corrected);
+    scene.show_time();
+    assert_eq!(scene.lines[0].1,"First");
+    scene.verse_candidates.clear(); scene.verse_selected = None; scene.verse_duration = -1; scene.lines.clear();
+    scene.m = Arc::new(Snap::visual_fixture(0));
+    let (reply,answers) = channel();
+    scene.fetch = Some(answers);
+    reply.send(lyric_lines("[00:01]A\n[00:04]B\n[00:06]C").into()).unwrap();
+    scene.show_time();
+    assert_eq!(scene.lines.len(),3);
+    let rich = crate::ttml::voices(r#"<tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata"><body><div>
+    <p begin="1s" end="3s"><span begin="1s" end="2s">Alpha </span><span begin="2s" end="3s">Beta</span></p>
+    <p begin="4s" end="6s">אבג<span ttm:role="x-bg"><span begin="4s" end="5s">ال</span><span begin="5s" end="6s">عربية</span></span></p>
+    <p begin="6s" end="9s"><span begin="6s" end="7s">Alpha Beta Gamma Delta Epsilon Zeta Eta Theta </span><span begin="7s" end="9s">Iota Kappa Lambda Mu Nu Xi</span></p>
+    </div></body></tt>"#)?;
+    reply.send(VerseCandidate { vocals:rich.clone(),duration:10.0,album_fit:0 }).unwrap();
+    reply.send(lyric_lines("[00:01]A\n[00:04]B\n[00:06]C").into()).unwrap();
+    drop(reply);
+    scene.show_time();
+    assert_eq!(scene.lines,rich.rows);
+    assert_eq!(scene.backing,[false,false,true,false]);
+    assert!(scene.fetch.is_none());
+    scene.m = Arc::new(Snap::visual_fixture(39900000));
+    assert!(scene.adjust_sync(1));
+    assert_eq!(scene.line,3);
+    assert!(scene.adjust_sync(-1));
+    assert_eq!(scene.line,1);
+    let mut previous = Vec::new();
+    for pos in [15000000,25000000,36250000,43000000,46000000,65000000] {
+        scene.m = Arc::new(Snap::visual_fixture(pos));
+        scene.show_time();
+        scene.step(0.03,0.0,0.0,0.0,0.0,false);
+        scene.dirty.any = true;
+        assert!(scene.draw(&gpu,Cover::None,None,true)?);
+        assert!(scene.verse.is_some());
+        if pos == 15000000 || pos == 65000000 {
+            assert!(!scene.verse_hits.iter().any(|r| r.4==50000000));
+        }
+        if pos == 46000000 {
+            assert_eq!(scene.verse_heights[1],Some(66.0));
+            assert_eq!(scene.verse_heights[2],Some(78.0));
+            assert!(scene.verse_hits.iter().any(|r| r.4==50000000 && r.3<45.0));
+        }
+        if pos == 15000000 {
+            let (x,y,scale) = scene.verse_rect();
+            let &(a,b,w,h,_) = scene.verse_hits.iter().find(|p|p.4==20000000).unwrap();
+            let pixel = (x+(a+w*0.5)*scale,y+(b+h*0.5)*scale);
+            assert!(matches!(scene.verse_target(pixel),Some(Do::Seek(v)) if (v-0.2).abs()<0.00001));
+            assert!(scene.verse_target((x+2.0,y+2.0)).is_none());
+            let &(l,t,w,h,idx) = scene.verse_hover_boxes.iter().find(|v|v.4==1).unwrap();
+            let point = (x+(l+w*0.5)*scale,y+(t+h*0.5)*scale);
+            let before = gpu.photo()?;
+            assert!(scene.hover(Some(point)),"point={point:?} panel={:?} boxes={:?}",scene.area(),scene.verse_hover_boxes);
+            assert_eq!(scene.verse_hover,Some(idx));
+            assert!(scene.draw(&gpu,Cover::None,None,false)?);
+            let after = gpu.photo()?;
+            let lit = |pic: &Pic| pic.px.chunks_exact(1920*4).skip((y+t*scale) as usize).take((h*scale) as usize)
+                .flat_map(|r| r[((x+l*scale) as usize)*4..((x+(l+w)*scale) as usize)*4].chunks_exact(4))
+                .map(|px| px[0].min(px[1]).min(px[2]) as u64).sum::<u64>();
+            assert!(lit(&after)>lit(&before));
+            scene.hover(None);
+            assert!(scene.verse_hover.is_none());
+            scene.advance_ms = 100;
+            assert!(matches!(scene.target(pixel),Some(Do::Seek(v)) if (v-0.19).abs()<0.00001));
+            scene.advance_ms = 0;
+            scene.lyrics = false;
+            assert!(scene.verse_target(pixel).is_none());
+            scene.lyrics = true;
+        }
+        let pic = gpu.photo()?;
+        let panel: Vec<_> = pic.px.chunks_exact(1920*4).skip(240).take(550).flat_map(|r| r[300*4..1600*4].chunks_exact(4).map(|p| p[0].min(p[1]).min(p[2]))).collect();
+        assert!(panel.iter().filter(|v| **v > 190).count() > 100,"missing text {pos}");
+        assert_ne!(panel,previous);
+        previous = panel;
+    }
+    scene.lines = add_interludes(lyric_lines("[00:04]A\n[00:05]B").into()).rows;
+    scene.verse_heights.clear();
+    scene.backing.clear();
+    scene.m = Arc::new(Snap::visual_fixture(20000000));
+    scene.show_time();
+    scene.step(0.03,0.0,0.0,0.0,0.0,false);
+    scene.dirty.any = true;
+    assert!(scene.draw(&gpu,Cover::None,None,true)?);
+    let (left,top,k) = scene.verse_rect();
+    let pic = gpu.photo()?;
+    for j in 0..3 {
+        let x = (left+k*(40.0+38.0*j as f64)) as usize;
+        let y = (top+k*427.0) as usize;
+        let dots = pic.px.chunks_exact(1920*4).skip(y-15).take(30).flat_map(|r|r[4*(x-13)..4*(x+13)].chunks_exact(4)).filter(|p| p[0].min(p[1]).min(p[2]) > 75).count();
+        assert!(dots>8,"missing interlude dot {j}");
+    }
+    scene.lyrics = false;
+    let mut m = Snap::visual_fixture(0);
+    m.album = "Album".into();
+    scene.show_media(&gpu,Arc::new(m.clone()),true);
+    let (_tx,rx) = channel();
+    scene.motion_rx = Some(rx);
+    scene.art_asked = true;
+    m.title = "Another".into();
+    scene.show_media(&gpu,Arc::new(m.clone()),true);
+    assert!(scene.motion_rx.is_some() && scene.art_asked);
+    scene.lines = lyric_lines("[00:01]old\n[00:02]old");
+    m.album = "Another release".into();
+    scene.show_media(&gpu,Arc::new(m),true);
+    assert!(scene.motion_rx.is_none() && !scene.art_asked);
+    assert!(scene.lines.is_empty(),"lyrics from the prior album must be cleared");
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires Windows Direct3D and a desktop session"]
+fn singer_alignment_renders() -> Result<()> {
+    unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None,windows::Win32::System::Com::COINIT_MULTITHREADED); }
+    let gpu = Gpu::new(1920,1080)?;
+    let mut scene = Scene::new(&gpu)?;
+    let mut design = Design::load();
+    design.panel = false;
+    scene.apply(&gpu,design);
+    scene.requested = true;
+    scene.animate = false;
+    scene.lyrics = true;
+    scene.m = Arc::new(Snap::visual_fixture(15_000_000));
+    for (text,opposite,right) in [("Synthetic voice",false,false),("Synthetic voice",true,true),
+        ("صوت تجريبي",false,true),("صوت تجريبي",true,false)] {
+        scene.lines = vec![(10_000_000,text.into()),(50_000_000,"Next".into())];
+        scene.backing = vec![false,false];
+        scene.opposite = vec![opposite,false];
+        scene.verse_heights.clear();
+        scene.verse_hover = None;
+        scene.show_time();
+        scene.step(0.03,0.0,0.0,0.0,0.0,false);
+        scene.dirty.any = true;
+        assert!(scene.draw(&gpu,Cover::None,None,true)?);
+        let &(x,y,w,h,_) = scene.verse_hits.iter().find(|r|r.4==10_000_000).expect("first lyric hit box");
+        assert!(if right { x+w>1100.0 } else { x<80.0 },"text={text} opposite={opposite} box={x},{y},{w},{h}");
+        let (left,top,k) = scene.verse_rect();
+        let point=(left+(x+w/2.0)*k,top+(y+h/2.0)*k);
+        assert!(matches!(scene.verse_target(point),Some(Do::Seek(v)) if (v-0.1).abs()<0.00001));
+        let pic = gpu.photo()?;
+        let x0=(left+x*k).max(0.0) as usize;
+        let x1=(left+(x+w)*k).min(1919.0) as usize;
+        let y0=(top+y*k).max(0.0) as usize;
+        let y1=(top+(y+h)*k).min(1079.0) as usize;
+        let bright=pic.px.chunks_exact(1920*4).skip(y0).take(y1-y0)
+            .flat_map(|row|row[4*x0..4*x1].chunks_exact(4))
+            .filter(|px| px[0].min(px[1]).min(px[2]) > 160).count();
+        assert!(bright>20,"missing rendered glyphs for {text}, opposite={opposite}: {bright}");
+    }
+    scene.lines = vec![(10_000_000,"Lead voice".into()),(10_000_000,"Echo one".into()),
+        (10_000_000,"Echo two".into()),(50_000_000,"Next".into())];
+    scene.backing = vec![false,true,true,false];
+    scene.opposite = vec![false;4];
+    scene.verse_heights.clear();
+    scene.show_time();
+    scene.step(0.03,0.0,0.0,0.0,0.0,false);
+    scene.dirty.any = true;
+    assert!(scene.draw(&gpu,Cover::None,None,true)?);
+    assert_eq!(scene.verse_hits.iter().filter(|r|r.4==10_000_000).count(),3,"each simultaneous voice must be clickable");
+    let ttml = r#"<tt xmlns="http://www.w3.org/ns/ttml" xmlns:m="http://www.w3.org/ns/ttml#metadata"><body><div><p begin="1s" end="4s"><span begin="1s" end="2s">Lead </span><span begin="2s" end="3s">voice</span><span m:role="x-bg"><span begin="1s" end="2s">Echo </span><span begin="2s" end="3s">one</span></span><span m:role="x-bg"><span begin="1.5s" end="2.5s">Echo </span><span begin="2.5s" end="3.5s">two</span></span></p><p begin="5s" end="6s">Next</p></div></body></tt>"#;
+    let parsed = crate::ttml::voices(ttml)?;
+    assert_eq!(parsed.backing,[false,true,true,false]);
+    scene.lines = parsed.rows; scene.backing = parsed.backing; scene.opposite = parsed.opposite;
+    scene.m = Arc::new(Snap::visual_fixture(22_000_000));
+    scene.verse_heights.clear(); scene.show_time(); scene.step(0.03,0.0,0.0,0.0,0.0,false);
+    scene.dirty.any = true;
+    assert!(scene.draw(&gpu,Cover::None,None,true)?);
+    assert!(scene.verse_hits.iter().any(|r|r.4==15_000_000),"second backing voice lost its own timestamp");
+    assert!(scene.verse_hits.iter().any(|r|r.4==25_000_000),"second backing voice lost its next timestamp");
+    let ttml = r#"<tt xmlns="http://www.w3.org/ns/ttml" xmlns:m="http://www.w3.org/ns/ttml#metadata"><body><div><p begin="1s" end="4s"><span begin="1s" end="3s">Lead </span><span begin="3s" end="4s">line</span><span m:role="x-bg"><span begin="1s" end="6s">Echo </span><span begin="6s" end="7s">late</span></span></p><p begin="5s" end="8s">Next line</p></div></body></tt>"#;
+    let parsed = crate::ttml::voices(ttml)?;
+    scene.lines = parsed.rows; scene.backing = parsed.backing; scene.opposite = parsed.opposite;
+    scene.m = Arc::new(Snap::visual_fixture(55_000_000));
+    scene.verse_heights.clear(); scene.show_time(); scene.step(0.03,0.0,0.0,0.0,0.0,false);
+    scene.dirty.any = true;
+    assert!(scene.draw(&gpu,Cover::None,None,true)?);
+    assert!(scene.verse_hits.iter().any(|r|r.4==60_000_000),"overlapping backing must keep syllable targets after the next line");
+    let last_tick = scene.word_tick;
+    scene.m = Arc::new(Snap::visual_fixture(56_000_000));
+    scene.step(0.03,0.0,0.0,0.0,0.0,false);
+    assert!(scene.word_tick>last_tick && scene.dirty.any,"overlapping backing must keep animating");
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires Windows Direct3D and a desktop session"]
+fn live_wallpaper_transparency() -> Result<()> {
+    unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None,windows::Win32::System::Com::COINIT_MULTITHREADED); }
+    let gpu = Gpu::new(640,360)?;
+    let mut scene = Scene::new(&gpu)?;
+    let mut design = Design::load();
+    design.panel = false; design.clock = Corner::Hidden; design.fx = TitleFx::Off; design.dim = 0;
+    scene.apply(&gpu,design);
+    assert!(scene.draw(&gpu,Cover::Wallpaper,None,true)?);
+    let transparent = gpu.photo()?;
+    assert!(transparent.px.chunks_exact(4).all(|p|p[3] == 0),"live wallpaper should show through the empty scene");
+    assert!(scene.draw(&gpu,Cover::None,None,true)?);
+    let opaque = gpu.photo()?;
+    assert!(opaque.px.chunks_exact(4).all(|p|p[3] == 255),"ordinary background should remain opaque");
+    Ok(())
+}
+
+#[test]
+fn better_lyrics_json_parses_word_ttml() {
+    let body = r#"{"ttml":"<tt xmlns=\"http://www.w3.org/ns/ttml\" xmlns:itunes=\"http://music.apple.com/lyric-ttml-internal\"><body><div><p begin=\"1s\" end=\"3s\"><span begin=\"1s\" end=\"2s\">Hello </span><span begin=\"2s\" end=\"3s\">world</span></p></div></body></tt>"}"#;
+    let vocals = parse_better_lyrics_json(body).expect("valid better lyrics ttml");
+    assert!(!vocals.rows.is_empty());
+    assert!(vocals.rows[0].1.contains('<'), "expected word-timed tags");
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires Windows Direct3D and a desktop session"]
+fn hit_area_includes_visible_lyrics() -> Result<()> {
+    unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None,windows::Win32::System::Com::COINIT_MULTITHREADED); }
+    let gpu = Gpu::new(1920,1080)?;
+    let mut scene = Scene::new(&gpu)?;
+    scene.apply(&gpu, Design::load());
+    scene.lyrics = true;
+    let mut fixture = Snap::visual_fixture(0);
+    fixture.id = Some("Spotify.exe".into());
+    fixture.title = "Test".into();
+    scene.m = Arc::new(fixture);
+    scene.lines = vec![(0, "Test lyric".into()), (10_000_000, "Next".into())];
+    let base = scene.area();
+    let (ox, oy, k) = scene.verse_rect();
+    scene.verse_hits = vec![(100.0, 200.0, 500.0, 60.0, 0)];
+    let union = scene.hit_area();
+    assert!(union.0 <= base.0.min(ox + 100.0 * k) + 0.01);
+    assert!(union.1 <= base.1.min(oy + 200.0 * k) + 0.01);
+    assert!(union.2 >= base.2.max(ox + 600.0 * k) - 0.01);
+    assert!(union.3 >= base.3.max(oy + 260.0 * k) - 0.01);
+    scene.lyrics = false;
+    assert_eq!(scene.hit_area(), base);
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires Windows Direct3D and a desktop session"]
+fn motion_source_status_notice() -> Result<()> {
+    unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None,windows::Win32::System::Com::COINIT_MULTITHREADED); }
+    let gpu = Gpu::new(1920,1080)?;
+    let mut scene = Scene::new(&gpu)?;
+    let mut design = Design::load(); design.panel = false;
+    scene.apply(&gpu,design);
+    scene.animate = true; scene.art_asked = true;
+    let (sender,receiver) = channel();
+    scene.motion_rx = Some(receiver);
+    sender.send(crate::clip::MotionEvent::SourceUnavailable).unwrap(); drop(sender);
+    let _ = scene.draw(&gpu,Cover::None,None,false)?;
+    let _ = scene.draw(&gpu,Cover::None,None,false)?;
+    assert!(scene.toast.as_ref().is_some_and(|toast|toast.0.contains("source unavailable")));
+    scene.motion_failed = false;
+    let (sender,receiver) = channel(); scene.motion_rx = Some(receiver); drop(sender);
+    let _ = scene.draw(&gpu,Cover::None,None,false)?;
+    assert!(scene.toast.as_ref().is_some_and(|toast|toast.0.contains("No motion artwork")));
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "online album artwork lookup and Media Foundation render, Windows desktop"]
+fn live_cover_panel() -> Result<()> {
+    unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None,windows::Win32::System::Com::COINIT_MULTITHREADED); }
+    let gpu = Gpu::new(1920,1080)?;
+    let mut scene = Scene::new(&gpu)?;
+    let mut opt = Design::load();
+    opt.panel = true;
+    scene.apply(&gpu,opt);
+    scene.lyrics = false;
+    scene.animate = true;
+    let mut meta = Snap::visual_fixture(0);
+    meta.id = Some("SpotifyTest.exe".into());
+    meta.title = "Test · no song match".into();
+    meta.artist = "Taylor Swift".into();
+    meta.album = "1989 (Taylor's Version)".into();
+    meta.playing = true;
+    scene.show_media(&gpu,Arc::new(meta.clone()),true);
+    scene.move_to((960.0,540.0));
+    let before = Instant::now();
+    let mut samples = vec![];
+    while before.elapsed() < Duration::from_secs(14) {
+        let changed = scene.motion_player.step(&gpu,0.03,true);
+        scene.step(0.03,0.0,0.0,0.0,0.0,false);
+        let _ = scene.draw(&gpu,Cover::None,None,changed)?;
+        if let Some((_,a)) = scene.motion_player.image() && a >= 0.98 && changed {
+            let (x,y) = scene.spot(198.0,223.0,60.0);
+            let pic = gpu.photo()?;
+            let square: Vec<_> = pic.px.chunks_exact(1920*4).skip(y as usize-60).take(120)
+                .flat_map(|r| r[(x as usize-60)*4..(x as usize+60)*4].iter().copied()).collect();
+            samples.push(square);
+            if samples.len()>=8 && samples.last() != samples.first() { break }
+        }
+        std::thread::sleep(Duration::from_millis(32));
+    }
+    println!("cover frames={} elapsed_ms={} native={:?}",samples.len(),before.elapsed().as_millis(),scene.motion_player.image().map(|(t,_)|(t.w,t.h)));
+    assert!(samples.len()>=8);
+    let delta = samples.first().unwrap().iter().zip(samples.last().unwrap()).filter(|(a,b)|a!=b).count();
+    println!("changed channels inside cover: {delta}");
+    assert!(delta>50);
+    let at = scene.spot(198.0,223.0,60.0);
+    meta.title = "Test · next track".into();
+    scene.show_media(&gpu, Arc::new(meta.clone()),true);
+    assert!(scene.motion_player.image().is_some(),"lost live cover on album transition");
+    assert_eq!(scene.spot(198.0,223.0,60.0),at);
+    meta.album = "Different edition".into();
+    scene.show_media(&gpu, Arc::new(meta),true);
+    assert!(scene.motion_player.image().is_none(),"old video leaked to next release");
+    Ok(())
 }

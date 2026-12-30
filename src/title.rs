@@ -24,8 +24,15 @@ fn short(title: &str) -> String {
     let s = if s.is_empty() { title } else { s };
     if s.chars().count() <= 44 { return s.into() }
     let head: String = s.chars().take(43).collect();
-    let cut = head.rfind(' ').filter(|c| *c > 20).unwrap_or(head.len());
+    let cut = head.rfind(' ').filter(|c| head[..*c].chars().count() > 20).unwrap_or(head.len());
     format!("{}…", head[..cut].trim_end_matches([' ', ',', '-']))
+}
+
+#[test]
+fn short_counts_characters_before_word_break() {
+    let title = format!("{} {}", "界".repeat(10), "a".repeat(40));
+    assert_eq!(short(&title), format!("{} {}…", "界".repeat(10), "a".repeat(32)));
+    assert_eq!(short(&"a ".repeat(30)), format!("{}…", "a ".repeat(21).trim_end()));
 }
 
 pub fn make(title: &str, round: bool) -> windows::core::Result<Pic> {

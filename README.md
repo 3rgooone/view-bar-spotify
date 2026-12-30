@@ -83,6 +83,8 @@ hotkey_volume_down=Ctrl+Alt+Down
 
 ## 3D backdrop
 
+**Lyrics timing (test build).** Turn lyrics on and use **Shift + wheel** over the 3D player. Each notch up advances lyrics by 50 ms, down delays them by 50 ms. The adjustment is limited to ±5 seconds and resets on track change. Playback and video timing do not change.
+
 <p align="center"><img src="docs/backdrop.jpg" alt="3D player on the desktop with the track title in glossy 3D letters, a ring of text around it, album art and controls"></p>
 
 Right-click the widget and choose **3D backdrop**: calm, strong, still (no motion and no music video) or off (the default). **Background** and **Title effect** are in the same menu.
@@ -90,7 +92,11 @@ Right-click the widget and choose **3D backdrop**: calm, strong, still (no motio
 - Buttons, seeking and scroll for volume work right on the desktop. Drag an empty part of the panel to move it.
 - The track title gets a neon, flame or glossy effect that glows with the volume of the music. Choose one, a new one every track, or none.
 - **Customize…**, also opened by right-clicking the panel, sets sizes, positions, colors, opacity, picture fit, blur, ring text, spheres, clock and how dark the music video is. Changes show right away.
-- **Music video** fills the background. When the track has a video in the Spotify app, the full video is mirrored live, in time with the music. If Spotify is playing only the audio, the mod presses **Switch to video** for you; if you go back to audio after that, it stays on audio until the next track. For a sharp picture the mod opens Spotify's own miniplayer, enlarges it and parks it at the edge of the screen; it closes when the clip is turned off. Keep the Spotify window open, not minimized. Otherwise the official preview plays if there is one: about 30 seconds, muted, repeating, from Apple's public catalog. Desktop icons are covered while the full video plays.
+- **Music video** fills the background. When Spotify has a video for the track, the full video is mirrored live in time with the music first. If no Spotify video appears after 6 seconds, the mod falls back to Apple's muted looping preview (Windows region and `US` in parallel, picking the highest compatible resolution via `video_width()`). For HLS (`.m3u8`) streams, it selects the highest H.264 (`avc1`, up to 2160p) variant on the worker thread and dynamically reallocates the GPU texture if the native resolution changes. Keep the Spotify window open (not minimized). Desktop icons are automatically hidden while a clip plays and restored on double-click on empty space (or automatically after a panic or restart if left hidden).
+- **Live wallpaper compatibility**: compatible with **Sucrose Wallpaper**, **Lively Wallpaper**, and **Wallpaper Engine**, both inside WinRust's `WorkerW` container (`rs-wpe-wall`) and as top-level `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE` overlay windows. When **Original background** is selected and a live wallpaper is detected, the backdrop switches to transparent premultiplied alpha so the animated wallpaper remains visible behind the 3D title, clock, card, and lyrics.
+- **Native 3D Music Tunnel**: when music plays with no video clip, a lightweight GPU-accelerated infinite tunnel of the album cover plays automatically (60 fps on AC power, 30 fps on battery, zero external apps required) with a beat-reactive center cover. Stops cleanly when paused so your wallpaper returns immediately.
+- **Smart taskbar placement**: on floating/narrow WinRust docks, the taskbar pill automatically stays above the dock (or below a top bar) even after dragging horizontally, without overlapping icons. Full-width taskbars keep their normal inside-the-bar behavior.
+- **Standalone controls**: drag the card to move it (works in both WinRust and live-wallpaper overlay modes), **Ctrl + double-click** the card to reset it to its default position, **Shift + wheel** over the card to adjust lyrics offset (±50 ms per step, ±5 s max), click any lyric line (or timed syllable on the active line) to seek — even when no music video clip is active. Right-click either the taskbar widget or the 3D card for quick toggles (**Lyrics**, **Motion artwork**, **Music tunnel**, **Reset 3D position**), and use **Customize…** for **Clear cache** and full styling.
 - Pick what is behind it: scenery, your own picture, the album art in motion or your original background. Your Windows wallpaper setting is never changed.
 - While it is on, the widget on the primary taskbar stays in compact mode and opens on hover.
 - It shows on the primary monitor and stops drawing while windows cover the desktop.
@@ -103,9 +109,12 @@ Track details come from the Windows media controls, so no Spotify login is neede
 
 The full video is shown by Windows itself, like an Alt+Tab thumbnail: nothing is recorded. To find it, the mod reads the layout of the Spotify window through Windows accessibility, and presses its miniplayer and **Switch to video** buttons the same way.
 
-The mod goes online only for the previews. While the backdrop is on and Spotify is not showing a video, it sends the title, the artist and your Windows region to Apple's search. If there is a preview, Windows plays it straight from Apple, about 20 MB per track. Turn **Music video** off to stop this.
+The mod goes online only when you enable those features and Spotify is playing in a moving backdrop:
+- **Music video fallback**: sends the track title, artist, and your Windows region (and `US` in parallel) to Apple's iTunes search (`itunes.apple.com`). If a preview is found, Windows plays it directly from Apple (`mzstatic.com` / `apple.com`, ~20 MB per track). Turn **Music video** off to disable this.
+- **Lyrics** *(off by default)*: sends the track title, artist, album, and duration to **`lyrics-api.boidu.dev`** (TTML cache) and **`lrclib.net`** (and any custom `lyrics_ttml_1..3` URL you configure). Turn **Lyrics** off to disable this.
+- **Motion artwork & online cover fallback** *(off by default)*: sends the artist and album name to **Apple Music** public pages (`itunes.apple.com` / `music.apple.com`) and, when needed for a static cover, to **Deezer** (`api.deezer.com`).
 
-It saves only its own settings and a small `errors.log` with error types and no track names. Like any website, Apple sees your IP address.
+It saves its own `settings.ini`, a small `errors.log` (error types only, no track names), and a local **disk cache** next to `settings.ini` (`cache/clip` and `cache/ttml`, FNV-1a hashed filenames with no track names, 7-day TTL). Use **Clear cache** in **Customize…** to delete it anytime. Like any website, those services see your IP address.
 
 ## Known limits
 
@@ -129,5 +138,42 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1 -Uninstall
 
 - **[WinRust](https://github.com/HuhDept/WinRust)** by [HuhDept](https://github.com/HuhDept) and its contributors: the taskbar and mod system this project depends on, and the source of the color palettes used to match the bar.
 - **View Bar Spotify** by [jefimdev](https://github.com/jefimdev).
+- **3D Backdrop v2, Music Tunnel, TTML Lyrics & enhancements** — made by **3rgooone** (GitHub) · Discord: **`3rgoune`** *(preferred contact)* · `3rgoune@proton.me`.
 
 This is an independent project, not affiliated with or endorsed by WinRust or Spotify. Spotify is a trademark of Spotify AB. The tracks and artwork in the images are fictional.
+
+
+### Online TTML & Best-First Lyrics
+
+When lyrics are enabled, the backdrop runs a **100% standalone, no-login parallel search** across:
+- **BetterLyrics TTML** (`lyrics-api.boidu.dev/getLyrics`) — returns Apple Music-style TTML with word/syllable timing (`itunes:timing="Word"`) when cached.
+- **LRCLIB** (`lrclib.net`) — standard search, primary-artist collaboration fallback, and exact cached lookup.
+- Optional custom public TTML feeds configured via `lyrics_ttml_1`, `lyrics_ttml_2`, `lyrics_ttml_3` in `settings.ini`:
+  `lyrics_ttml_1=https://example.org/timing?title={title}&artist={artist}&album={album}&seconds={duration}`
+
+All replies are ranked in real time with a **strict best-first rule**: **word-synced (`+1000` tier + `400 × ratio`) always beats line-synced**, then duration match and album fit. A discrete toast badge (`Lyrics · word sync` or `Lyrics · line sync`) confirms the active mode.
+
+**Click any synchronized line** (or a timed syllable on the active line) to seek directly to that moment — **works with or without an active background clip**. Double-click empty space outside the text and card while a clip is active to reveal desktop icons.
+
+The lyric renderer supports:
+- Bloom-style scrolling and focus scaling, progressive word/syllable sweep, subtle active-line glow (no opaque box), and distance-based blur (cleared on hover).
+- Per-letter scale emphasis on sustained words and 3 animated dots during instrumental breaks (≥ 3 s with known end time).
+- Simultaneous multi-voice lines (duets and 3+ voices), opposite singer alignment (`ttm:agent`), nested/overlapping collapsible backing vocals (`x-bg`), and RTL shaping (Arabic/Hebrew).
+- Album-change invalidation and late-duration re-ranking.
+
+
+## Motion artwork and tests
+
+Click the cover on the 3D panel to turn album motion on or off (`art_motion` in `settings.ini`). The video **inside** the cover is an album animation (not a crop of the music video), fetched from Apple Music's public pages (`videoArtwork`, `tallVideoArtwork`, `motionDetailSquare`, `motionSquareVideo1x1`, `motionDetailTall`, `motionTallVideo3x4`) and played via `best_hls()` at the highest H.264 (`avc1`, ≤ 2160p) resolution. When no public animation is available, it falls back to static cover art (Apple Music → Deezer) while preserving the 3D tilt, float, and flip animations on track change.
+
+**No Spicetify, Spotify login, or third-party client dependency is required.** Works with standard Spotify (and stays compatible alongside Spicetify).
+
+For reproducible Windows verification:
+
+- `cargo test --locked` — offline unit suite (**66 passed, 0 failed**).
+- `cargo test --locked live_wallpaper_transparency -- --ignored` — Direct3D premultiplied alpha check.
+- `cargo test --locked motion_source_status_notice -- --ignored` — status toast check.
+- `cargo test --locked hit_area_includes_visible_lyrics -- --ignored` — lyrics click area union check.
+- `cargo test --locked render_lyric_frames -- --ignored` — Direct3D + synthetic TTML check.
+- `cargo test --locked live_editorial_video -- --ignored --nocapture` — online 1080×1080 HLS check.
+- `cargo build --release --locked` — optimized release binary check.

@@ -15,12 +15,13 @@ enum Kind {
     Choice(&'static str, List),
     Num(&'static str, i32, i32, i32),
     Switch(&'static str),
+    SwitchOff(&'static str),
     Write(&'static str, usize),
     Push(Run),
     Auto, Dots,
 }
 #[derive(Clone, Copy)]
-enum Run { Places, Pick, Restore }
+enum Run { Places, Pick, Restore, ClearCache }
 struct Item { kind: Kind, name: &'static str, y: f64, h: f64 }
 
 struct Win {
@@ -97,6 +98,9 @@ fn items() -> Vec<Item> {
         i(Note, "With the 3D backdrop on, changes show on the desktop right away. Minimize other windows to watch them.", "Com o fundo 3D ligado, as mudanças aparecem na hora na área de trabalho. Minimize as outras janelas para acompanhar."),
         i(Head, "General", "Geral"),
         i(Choice("fundo", l(&[("Off", "Desligado", "desligado"), ("Calm", "Calmo", "calmo"), ("Strong", "Forte", "forte"), ("Still", "Parado", "parado")])), "3D backdrop", "Fundo 3D"),
+        i(SwitchOff("lyrics"), "Lyrics", "Letras"),
+        i(SwitchOff("art_motion"), "Motion artwork", "Capa animada"),
+        i(SwitchOff("music_tunnel"), "Music tunnel", "Túnel musical"),
         i(Auto, "Color", "Cor"),
         i(Dots, "", ""),
         i(Write("fundo_cor", 7), "Color code", "Código da cor"),
@@ -134,6 +138,7 @@ fn items() -> Vec<Item> {
         i(Choice("relogio", l(&[("Bottom right", "Inferior direito", "inferiordireito"), ("Bottom left", "Inferior esquerdo", "inferioresquerdo"), ("Top right", "Superior direito", "superiordireito"), ("Top left", "Superior esquerdo", "superioresquerdo"), ("Hidden", "Oculto", "oculto")])), "Corner", "Canto"),
         i(Num("relogio_tamanho", 100, 50, 200), "Size", "Tamanho"),
         i(Head, "", ""),
+        i(Push(Run::ClearCache), "Clear cache", "Limpar cache"),
         i(Push(Run::Restore), "Restore defaults", "Restaurar o padrão"),
         i(Note, "Keeps your background, your picture and whether videos show.", "Mantém o papel de parede, a sua imagem e a escolha de mostrar clipes."),
     ]
@@ -192,9 +197,11 @@ impl Win {
     fn act(&mut self, i: usize) {
         match &self.items[i].kind {
             Kind::Switch(key) => { let key = *key; let on = self.text(key) != "nao"; self.later(key, on.then(|| "nao".into())) }
+            Kind::SwitchOff(key) => { let key = *key; let on = self.text(key) == "sim"; self.later(key, (!on).then(|| "sim".into())) }
             Kind::Auto => { let on = self.text("fundo_cor").is_empty(); self.later("fundo_cor", on.then(|| COLORS[0].into())) }
             Kind::Choice(key, list) => { let n = self.index(key, list); self.drop = if self.drop.is_some() { None } else { Some((i, n)) } }
             Kind::Push(Run::Places) => self.clear(&["fundo_lugar", "nome_x", "nome_y"]),
+            Kind::Push(Run::ClearCache) => crate::cache::clear(),
             Kind::Push(Run::Restore) => self.clear(&KEYS),
             Kind::Push(Run::Pick) => app::pick(),
             _ => {}
@@ -278,6 +285,7 @@ impl Win {
                         if let Some(l) = &t { g.write(&t, x + w - l.width, mid - l.height() / 2.0, ink, 0.7, true) }
                     }
                     Kind::Switch(key) => { name(g); tick(self.text(key) != "nao") }
+                    Kind::SwitchOff(key) => { name(g); tick(self.text(key) == "sim") }
                     Kind::Auto => { name(g); tick(self.text("fundo_cor").is_empty()); word(t("From the album art", "A cor da capa"), x + 28.0, mid, 1.0, w); }
                     Kind::Dots => for (n, c) in COLORS.iter().enumerate() {
                         let cx = x + 12.0 + n as f64 * w / 8.0;

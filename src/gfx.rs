@@ -237,6 +237,40 @@ impl Gfx {
         }
     }
 
+    // Soft linear gradient sweep across each active syllable. Direct2D clamps
+    // both ends of a linear brush, so the dim and lit regions cost one draw.
+    pub fn lyric_sweep(&self, label: &Option<Text>, x: f64, y: f64, begin: f64, end: f64, amount: f64, em: f64, full: bool) {
+        let Some(t) = label else { return };
+        let (a,b) = sweep_band(begin,end,amount,em);
+        if let Some(brush) = self.linear(pt(x+a,y),pt(x+b,y),&[(0.0,WHITE,1.0),(1.0,WHITE,0.35)]) {
+            unsafe { self.rt.DrawTextLayout(pt(x,y),if full { &t.full } else { &t.cut },&brush,D2D1_DRAW_TEXT_OPTIONS_CLIP) }
+        } else {
+            self.write(label,x,y,WHITE,0.35+0.65*amount,full)
+        }
+    }
+
+    // Draw the layout once into a command list and soften its alpha, rather than
+    // drawing four offset ghost copies. Keep the original target for the next row.
+    pub fn lyric_blur(&self, text: &Option<Text>, x: f64, y: f64, alpha: f64, sigma: f64) -> Result<()> {
+        if alpha <= 0.001 || text.is_none() { return Ok(()) }
+        if sigma <= 0.05 { self.write(text,x,y,WHITE,alpha,false); return Ok(()) }
+        unsafe {
+            let ctx: ID2D1DeviceContext = self.rt.cast()?;
+            let saved = ctx.GetTarget()?;
+            let commands = ctx.CreateCommandList()?;
+            let effect = ctx.CreateEffect(&CLSID_D2D1GaussianBlur)?;
+            effect.SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32,D2D1_PROPERTY_TYPE_FLOAT,&(sigma.min(12.0) as f32).to_ne_bytes())?;
+            ctx.SetTarget(&commands);
+            self.write(text,x,y,WHITE,alpha,false);
+            ctx.SetTarget(&saved);
+            commands.Close()?;
+            effect.SetInput(0,&commands,true);
+            let image = effect.GetOutput()?;
+            ctx.DrawImage(&image,None,None,D2D1_INTERPOLATION_MODE_LINEAR,D2D1_COMPOSITE_MODE_SOURCE_OVER);
+        }
+        Ok(())
+    }
+
     pub fn write(&self, t: &Option<Text>, x: f64, y: f64, c: Rgb, a: f64, whole: bool) {
         if let Some(t) = t && a > 0.0 {
             let b = self.brush(c, a);
@@ -245,7 +279,39 @@ impl Gfx {
     }
 }
 
+fn sweep_band(begin: f64, end: f64, amount: f64, em: f64) -> (f64,f64) {
+    let dir = if end < begin { -1.0 } else { 1.0 };
+    let fade = dir*em.max(1.0)*0.75;
+    let a = begin-fade + (end-begin+fade)*amount.clamp(0.0,1.0);
+    (a,a+fade)
+}
+
+#[test]
+fn sweep_limits() {
+    for (a,b) in [(0.0,160.0),(160.0,0.0)] {
+        assert!((sweep_band(a,b,0.0,50.0).1-a).abs()<1e-8);
+        assert!((sweep_band(a,b,1.0,50.0).0-b).abs()<1e-8);
+        let (l,r) = sweep_band(a,b,0.5,50.0);
+        assert!(((l+r)*0.5-80.0).abs()<1e-8);
+        assert!(((l-r).abs()-37.5).abs()<1e-8);
+    }
+}
+
 impl Text {
+    pub fn caret_x(&self, index: u32) -> Option<f64> {
+        let (mut x,mut y) = (0.0,0.0);
+        let mut metrics = DWRITE_HIT_TEST_METRICS::default();
+        unsafe { self.cut.HitTestTextPosition(index,false,&mut x,&mut y,&mut metrics).ok()?; }
+        Some(x as f64)
+    }
+
+    pub fn lyric_rtl(&self) {
+        unsafe {
+            let _ = self.cut.SetReadingDirection(DWRITE_READING_DIRECTION_RIGHT_TO_LEFT);
+            let _ = self.cut.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        }
+    }
+
     /// Centraliza as linhas entre si.
     pub fn centre(&self) { unsafe { let _ = self.full.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER); } }
     /// Onde a tinta aparece de verdade: esquerda, topo, largura e altura.
