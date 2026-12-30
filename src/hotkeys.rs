@@ -33,14 +33,21 @@ fn parse(text: &str) -> Option<(HOT_KEY_MODIFIERS, u32)> {
     (mods.0 != 0 && key != 0).then_some((mods, key))
 }
 
-/// 1 = esconder/mostrar, 2 = mais volume, 3 = menos volume.
+/// 1 = hide/show, 2 = volume up, 3 = volume down.
+/// Optional (registered only when explicitly set in settings.ini):
+/// 4 = backdrop, 5 = lyrics, 6 = music tunnel, 7 = sync +50 ms, 8 = sync -50 ms.
 pub fn start(h: HWND) {
     unsafe {
-        for id in 1..=3 { let _ = UnregisterHotKey(Some(h), id); }
+        for id in 1..=8 { let _ = UnregisterHotKey(Some(h), id); }
         if !settings::hotkeys() { return }
         let toggle = if types(b'S' as u32) { "Ctrl+Alt+Home" } else { "Ctrl+Alt+S" };
         for (id, name, normal) in [(1, "hotkey_toggle", toggle), (2, "hotkey_volume_up", "Ctrl+Alt+Up"), (3, "hotkey_volume_down", "Ctrl+Alt+Down")] {
             if let Some((m, k)) = parse(&settings::text(name).unwrap_or(normal.into())) { let _ = RegisterHotKey(Some(h), id, m, k); }
+        }
+        for (id, name) in [(4, "hotkey_backdrop"), (5, "hotkey_lyrics"), (6, "hotkey_tunnel"), (7, "hotkey_sync_up"), (8, "hotkey_sync_down")] {
+            if let Some(raw) = settings::text(name) && let Some((m, k)) = parse(&raw) {
+                let _ = RegisterHotKey(Some(h), id, m, k);
+            }
         }
     }
 }

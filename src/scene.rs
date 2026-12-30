@@ -186,9 +186,9 @@ fn lyric_artist_collaborations() {
 }
 
 fn request_verses(m: &Snap) -> Receiver<VerseCandidate> {
-    enum Source { Search { exact: bool, primary: bool }, BetterLyrics, Ttml(String) }
+    enum Source { Search { exact: bool, primary: bool }, CachedTtml, Ttml(String) }
     let (tx,rx) = channel();
-    let mut servers = vec![Source::BetterLyrics, Source::Search { exact:false, primary:false }];
+    let mut servers = vec![Source::CachedTtml, Source::Search { exact:false, primary:false }];
     if primary_artist(&m.artist) != m.artist.trim() && !primary_artist(&m.artist).is_empty() {
         servers.push(Source::Search { exact:false, primary:true });
     }
@@ -211,7 +211,7 @@ fn request_verses(m: &Snap) -> Receiver<VerseCandidate> {
                     let query_artist = if primary { primary_artist(&artist) } else { &artist };
                     search_lines(&title,&artist,&album,duration,exact,query_artist)
                 },
-                Source::BetterLyrics => better_lyrics_ttml(&title,&artist,&album,duration).map(|vocals|vec![VerseCandidate { vocals,duration,album_fit:1 }]),
+                Source::CachedTtml => cached_ttml_feed(&title,&artist,&album,duration).map(|vocals|vec![VerseCandidate { vocals,duration,album_fit:1 }]),
                 Source::Ttml(url) => remote_ttml(&url,&title,&artist,&album,duration).map(|vocals|vec![VerseCandidate { vocals,duration:0.0,album_fit:0 }]),
             };
             if let Ok(rows) = rows {
@@ -225,13 +225,13 @@ fn request_verses(m: &Snap) -> Receiver<VerseCandidate> {
     rx
 }
 
-fn parse_better_lyrics_json(body: &str) -> Result<crate::ttml::Vocals> {
+fn parse_ttml_json(body: &str) -> Result<crate::ttml::Vocals> {
     use windows::Data::Json::JsonObject;
     let ttml = JsonObject::Parse(&HSTRING::from(body))?.GetNamedString(h!("ttml"))?.to_string_lossy();
     crate::ttml::voices(&ttml)
 }
 
-fn better_lyrics_ttml(title: &str, artist: &str, album: &str, seconds: f64) -> Result<crate::ttml::Vocals> {
+fn cached_ttml_feed(title: &str, artist: &str, album: &str, seconds: f64) -> Result<crate::ttml::Vocals> {
     use windows::{Foundation::Uri, Web::Http::HttpClient};
     let who = primary_artist(artist);
     let cache_key = format!("{who}\t{title}\t{album}");
@@ -251,7 +251,7 @@ fn better_lyrics_ttml(title: &str, artist: &str, album: &str, seconds: f64) -> R
     let body = HttpClient::new()?.GetStringAsync(&Uri::CreateUri(&HSTRING::from(url))?)?.join()?;
     if body.len() > 2_000_000 { return Err(Error::empty()) }
     let text = body.to_string_lossy();
-    let vocals = parse_better_lyrics_json(&text)?;
+    let vocals = parse_ttml_json(&text)?;
     if !vocals.rows.is_empty() {
         if let Ok(ttml) = windows::Data::Json::JsonObject::Parse(&HSTRING::from(&text)).and_then(|o| o.GetNamedString(h!("ttml"))) {
             crate::cache::set("ttml", &cache_key, &ttml.to_string_lossy());
@@ -808,7 +808,7 @@ pub struct Scene {
     faces: [Option<Tex>; 2], track: String, shown: u32, seen: bool,
     time: [String; 2], clock_text: [String; 2], done: f64, toast: Option<(String, Instant)>, toast_queue: std::collections::VecDeque<String>, state: String,
     hero_at: (f64, f64), pub centre: (f64, f64), hot: Hit,
-    x: f64, y: f64, t: f64, live: f64, spin: f64, spin_to: f64, amp: f64, veil: f64, pulse: f64, age: f64, turn: f64, force: f64, last: Vec<f32>,
+    x: f64, y: f64, t: f64, live: f64, tunnel_alpha: f64, spin: f64, spin_to: f64, amp: f64, veil: f64, pulse: f64, age: f64, turn: f64, force: f64, last: Vec<f32>,
     orbit: f64, tilt: (f64, f64), float: f64, lift: (f64, f64),
 }
 
@@ -838,13 +838,14 @@ impl Scene {
             panel: None, land: vec![], sky: None, low, orb: None, ring: None, clock: None, image: None, solid: BLACK, mode: Mode::Smoke,
             word: None, look: 0, art: 0, arts: channel(), making: None, busy: false, faces: [None, None], track: "?".into(), shown: u32::MAX, seen: false,
             time: Default::default(), clock_text: Default::default(), done: 0.0, toast: None, toast_queue: Default::default(), state: String::new(), hero_at: (0.0, 0.0), centre: (w / 2.0, h / 2.0), hot: Hit::None,
-            x: 0.0, y: 0.0, t: 0.0, live: 0.0, spin: 0.0, spin_to: 0.0, amp: 0.0, veil: 0.0, pulse: 0.0, age: 9.0, turn: 34.0, force: 1.0, last: vec![], orbit: 0.0, tilt: (0.0, 0.0), float: 0.0, lift: (0.0, 0.0),
+            x: 0.0, y: 0.0, t: 0.0, live: 0.0, tunnel_alpha: 0.0, spin: 0.0, spin_to: 0.0, amp: 0.0, veil: 0.0, pulse: 0.0, age: 9.0, turn: 34.0, force: 1.0, last: vec![], orbit: 0.0, tilt: (0.0, 0.0), float: 0.0, lift: (0.0, 0.0),
         })
     }
 
     fn o(&self) -> &Design { self.o.as_ref().expect("design") }
     pub fn has_fx(&self) -> bool { self.o.as_ref().is_some_and(|o| o.fx != TitleFx::Off) }
     fn music(&self) -> bool { self.m.id.is_some() && !self.m.title.is_empty() }
+    fn extras_allowed(&self) -> bool { self.m.spotify() || crate::settings::text("other_player_extras").as_deref() == Some("sim") }
     pub fn has_panel(&self) -> bool { self.music() && self.o().panel }
     /// Onde o painel recebe o mouse, em pixels: esquerda, topo, direita, embaixo.
     pub fn area(&self) -> (f64, f64, f64, f64) {
@@ -859,7 +860,7 @@ impl Scene {
         if self.has_panel() {
             rects.push(self.area());
         }
-        if self.lyrics && self.m.spotify() && !self.lines.is_empty() {
+        if self.lyrics && self.extras_allowed() && !self.lines.is_empty() {
             let (ox, oy, k) = self.verse_rect();
             let pad = 6.0;
             for &(x, y, w, h, _) in &self.verse_hits {
@@ -1297,9 +1298,16 @@ impl Scene {
         }
         let part = self.m.part();
         let pos = self.verse_position();
-        if self.lyrics && self.music() && self.m.spotify() && !self.requested && self.lines.is_empty() && !self.m.title.is_empty() && !self.m.artist.is_empty() {
+        if self.lyrics && self.music() && self.extras_allowed() && !self.requested && self.lines.is_empty() && !self.m.title.is_empty() && !self.m.artist.is_empty() {
             self.requested = true;
             self.fetch = Some(request_verses(&self.m));
+        }
+        if let Some(off) = crate::settings::text("lyrics_offset_ms").and_then(|v| v.parse::<i32>().ok()) {
+            let clamped = off.clamp(-5000, 5000);
+            if clamped != self.advance_ms {
+                self.advance_ms = clamped;
+                self.dirty.any = true;
+            }
         }
         let mut changed = self.verse_duration != self.m.end;
         self.verse_duration = self.m.end;
@@ -1389,6 +1397,15 @@ impl Scene {
         let soft = |s: f64| 1.0 - (-dt * s).exp();
         let play = if self.m.playing && force > 0.0 { 1.0 } else { 0.0 };
         self.force = force;
+        let tunnel_want = !covered && self.m.playing && self.music() && self.extras_allowed()
+            && crate::settings::text("music_tunnel").as_deref() == Some("sim");
+        let next_ta = (self.tunnel_alpha + if tunnel_want { dt * 3.0 } else { -dt * 3.5 }).clamp(0.0, 1.0);
+        if (next_ta - self.tunnel_alpha).abs() > 0.001 {
+            self.tunnel_alpha = next_ta;
+            self.dirty.any = true;
+        } else {
+            self.tunnel_alpha = if tunnel_want { 1.0 } else { 0.0 };
+        }
         self.live = near(self.live, play, soft(3.2));
         if self.live > 0.0 { self.t += dt }
         (self.x, self.y) = (near(self.x, on(mx), soft(3.2)), near(self.y, on(my), soft(3.2)));
@@ -1474,7 +1491,7 @@ impl Scene {
             self.stop_motion(gpu);
         }
         let covers = match &cover { Cover::None => 0.0, Cover::Clip(_, a) => 1.0 + a, Cover::Behind => 3.0, Cover::Wallpaper => 4.0 };
-        if self.animate && self.has_panel() && !self.art_asked && self.m.spotify() && !self.m.album_by().is_empty() && !self.m.title.is_empty() {
+        if self.animate && self.has_panel() && !self.art_asked && self.extras_allowed() && !self.m.album_by().is_empty() && !self.m.title.is_empty() {
             let (tx,rx) = channel();
             self.art_asked = true;
             self.motion_failed = false;
@@ -1796,22 +1813,19 @@ impl Scene {
         if matches!(cover,Cover::Wallpaper) && o.dim > 0 {
             gpu.draw(Fx::Flat,None,&full([1.0,1.0]),&Const { cold:[0.0;4], ..k(o.dim as f64/100.0) },true);
         }
-        // Native 3D Music Tunnel: opt-in (off by default), Spotify only when no video clip is playing.
-        let tunnel_on = !matches!(cover, Cover::Behind | Cover::Clip(..))
-            && self.m.playing
-            && self.music()
-            && self.m.spotify()
-            && crate::settings::text("music_tunnel").as_deref() == Some("sim");
+        // Native 3D Music Tunnel: opt-in (off by default), fades smoothly in/out.
+        let tunnel_on = !matches!(cover, Cover::Behind | Cover::Clip(..)) && self.tunnel_alpha > 0.005;
         if tunnel_on {
+            let ta = self.tunnel_alpha;
             let face_idx = (self.spin_to / 180.0).round() as usize % 2;
             if let Some(tex) = self.motion_player.image().map(|v| v.0).or(self.faces[face_idx].as_ref()) {
-                // Opaque backing while the Music Tunnel plays so the underlying wallpaper never bleeds through.
-                gpu.draw(Fx::Flat, None, &full([1.0, 1.0]), &Const { cold: f4(c.d), ..k(1.0) }, true);
+                // Backing fades smoothly so the underlying wallpaper never pops.
+                gpu.draw(Fx::Flat, None, &full([1.0, 1.0]), &Const { cold: f4(c.d), ..k(ta) }, true);
                 let phase = (self.t * 0.18).fract();
                 let layers = 5usize;
                 let base_size = self.w.max(self.h) * 0.68;
                 let aspect = (tex.w as f64 / tex.h.max(1) as f64).clamp(0.5, 2.0);
-                let strength = if singing { 0.30 } else { 0.46 };
+                let strength = (if singing { 0.30 } else { 0.46 }) * ta;
                 for i in 0..layers {
                     let d = (i as f64 + phase) / layers as f64;
                     let scale = 0.28 + d.powf(1.65) * 1.38 + self.pulse * 0.06 * d;
@@ -1829,8 +1843,8 @@ impl Scene {
                 let cs = self.h * 0.36 + self.pulse * 6.0;
                 let cx = (self.w - cs) / 2.0 + dx * 8.0;
                 let cy = (self.h - cs) / 2.0 + dy * 6.0;
-                gpu.draw(Fx::Flat, None, &self.rect(cx - 4.0, cy - 4.0, cs + 8.0, cs + 8.0, [1.0, 1.0]), &Const { cold: f4(c.edge), ..k(0.28) }, true);
-                img(tex, &self.rect(cx, cy, cs, cs, [1.0, 1.0]), if singing { 0.80 } else { 0.96 });
+                gpu.draw(Fx::Flat, None, &self.rect(cx - 4.0, cy - 4.0, cs + 8.0, cs + 8.0, [1.0, 1.0]), &Const { cold: f4(c.edge), ..k(0.28 * ta) }, true);
+                img(tex, &self.rect(cx, cy, cs, cs, [1.0, 1.0]), (if singing { 0.80 } else { 0.96 }) * ta);
             }
         }
         if let Cover::Clip(t, a) = &cover {
@@ -2308,9 +2322,9 @@ fn live_wallpaper_transparency() -> Result<()> {
 }
 
 #[test]
-fn better_lyrics_json_parses_word_ttml() {
+fn remote_ttml_json_parses_word_ttml() {
     let body = r#"{"ttml":"<tt xmlns=\"http://www.w3.org/ns/ttml\" xmlns:itunes=\"http://music.apple.com/lyric-ttml-internal\"><body><div><p begin=\"1s\" end=\"3s\"><span begin=\"1s\" end=\"2s\">Hello </span><span begin=\"2s\" end=\"3s\">world</span></p></div></body></tt>"}"#;
-    let vocals = parse_better_lyrics_json(body).expect("valid better lyrics ttml");
+    let vocals = parse_ttml_json(body).expect("valid ttml json");
     assert!(!vocals.rows.is_empty());
     assert!(vocals.rows[0].1.contains('<'), "expected word-timed tags");
 }

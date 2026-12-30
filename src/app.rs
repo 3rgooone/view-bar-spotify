@@ -205,7 +205,26 @@ fn handle(a: &mut App, all: &mut Vec<Widget>, h: HWND, msg: u32, wp: WPARAM, lp:
             WM_TIMER => {}
             WM_HOTKEY => match wp.0 {
                 1 => { a.hidden = !a.hidden; for w in all.iter_mut() { w.place(a) } }
-                n => a.change_volume(if n == 2 { 0.05 } else { -0.05 }),
+                2 | 3 => a.change_volume(if wp.0 == 2 { 0.05 } else { -0.05 }),
+                4 => {
+                    let next = if Motion::load() == Motion::Off { Motion::Calm } else { Motion::Off };
+                    next.save();
+                    a.keep_backdrop(true);
+                }
+                5 => {
+                    let on = settings::text("lyrics").as_deref() == Some("sim");
+                    settings::set("lyrics", if on { None } else { Some("sim") });
+                }
+                6 => {
+                    let on = settings::text("music_tunnel").as_deref() == Some("sim");
+                    settings::set("music_tunnel", if on { None } else { Some("sim") });
+                }
+                7 | 8 => {
+                    let cur = settings::text("lyrics_offset_ms").and_then(|v| v.parse::<i32>().ok()).unwrap_or(0);
+                    let next = (cur + if wp.0 == 7 { 50 } else { -50 }).clamp(-5000, 5000);
+                    settings::set("lyrics_offset_ms", Some(&next.to_string()));
+                }
+                _ => {}
             },
             _ => return None,
         }

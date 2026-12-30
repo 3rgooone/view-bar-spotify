@@ -5,10 +5,46 @@ mod cache; mod ttml; mod app; mod backdrop; mod bars; mod clip; mod cover; mod c
 use std::{io::Write, sync::OnceLock};
 use windows::{Win32::{Globalization::GetUserDefaultUILanguage, System::Threading::*, UI::HiDpi::*}, core::*};
 
+/// Portuguese on Portuguese Windows; French on French Windows; English otherwise.
+pub fn tf<'a>(en: &'a str, pt: &'a str, fr: &'a str) -> &'a str {
+    static LANG: OnceLock<u16> = OnceLock::new();
+    match *LANG.get_or_init(|| unsafe { GetUserDefaultUILanguage() } & 0x3FF) {
+        0x16 => pt,
+        0x0C => fr,
+        _ => en,
+    }
+}
+
 /// Portugues quando o Windows esta em portugues; ingles no resto.
 pub fn t<'a>(en: &'a str, pt: &'a str) -> &'a str {
-    static PT: OnceLock<bool> = OnceLock::new();
-    if *PT.get_or_init(|| unsafe { GetUserDefaultUILanguage() } & 0x3FF == 0x16) { pt } else { en }
+    tf(en, pt, en)
+}
+
+fn print_diag() {
+    let (_, files) = cache::stats();
+    let max_mb = cache::max_bytes() / (1024 * 1024);
+    let monitors = backdrop::monitors_summary();
+    let desktop_found = backdrop::desktop().is_some();
+    let report = format!(
+        "View Bar Spotify v{}\nWinRust desktop: {}\nMonitors:\n{}\nCache: {} ({} files, quota {} MB)\nSettings:\n  fundo={}\n  fundo_tipo={}\n  backdrop_monitor={}\n  lyrics={}\n  art_motion={}\n  music_tunnel={}\n  other_player_extras={}\n  card_lyrics_lines={}\n",
+        env!("CARGO_PKG_VERSION"),
+        desktop_found,
+        monitors,
+        cache::size_label(),
+        files,
+        max_mb,
+        settings::text("fundo").unwrap_or_else(|| "desligado".into()),
+        settings::text("fundo_tipo").unwrap_or_else(|| "paisagem".into()),
+        settings::text("backdrop_monitor").unwrap_or_else(|| "primary".into()),
+        settings::text("lyrics").unwrap_or_else(|| "nao".into()),
+        settings::text("art_motion").unwrap_or_else(|| "nao".into()),
+        settings::text("music_tunnel").unwrap_or_else(|| "nao".into()),
+        settings::text("other_player_extras").unwrap_or_else(|| "nao".into()),
+        settings::text("card_lyrics_lines").unwrap_or_else(|| "1".into()),
+    );
+    let path = settings::dir().join("diag.txt");
+    let _ = std::fs::write(&path, &report);
+    println!("{report}");
 }
 
 /// errors.log ao lado do programa, no maximo uns 64 KB. So o lugar do erro, nunca nome de musica ou de pasta.
@@ -21,6 +57,10 @@ pub fn log(text: &str) {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--diag") {
+        print_diag();
+        return;
+    }
     let back = args.iter().position(|a| a == "--fundo").map(|i| args.get(i + 1).and_then(|p| p.parse().ok()).unwrap_or(0));
     unsafe {
         if args.iter().any(|a| a == "--close") {

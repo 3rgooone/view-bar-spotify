@@ -52,3 +52,73 @@ impl Design {
         }
     }
 }
+
+fn presets_file() -> std::path::PathBuf {
+    settings::dir().join("presets.ini")
+}
+
+/// Apply a built-in look preset or the saved custom preset from `presets.ini`.
+pub fn apply_preset(name: &str) {
+    match name {
+        "default" => settings::set_many(&KEYS.iter().map(|k| (*k, None)).collect::<Vec<_>>()),
+        "minimal" => settings::set_many(&[
+            ("estilo", Some("padrao")), ("fundo_tipo", Some("original")), ("fundo_efeito", Some("desligado")),
+            ("anel", Some("nao")), ("esferas", Some("nao")), ("painel_tamanho", Some("90")),
+            ("painel_solidez", Some("85")), ("relogio", Some("oculto")), ("music_tunnel", None),
+        ]),
+        "glass" => settings::set_many(&[
+            ("estilo", Some("glass")), ("fundo_tipo", Some("capa")), ("fundo_desfoque", Some("35")),
+            ("fundo_escurecer", Some("25")), ("fundo_efeito", Some("neon")), ("anel", Some("sim")),
+            ("esferas", Some("sim")), ("painel_solidez", Some("70")), ("relogio", Some("inferiordireito")),
+        ]),
+        "cinema" => settings::set_many(&[
+            ("estilo", Some("glass")), ("fundo_tipo", Some("original")), ("fundo_efeito", Some("desligado")),
+            ("clipe", Some("sim")), ("clipe_escurecer", Some("45")), ("clipe_fumaca", Some("60")),
+            ("painel_tamanho", Some("85")), ("painel_solidez", Some("65")), ("relogio", Some("oculto")),
+        ]),
+        "cover_match" => settings::set_many(&[
+            ("cor", Some("capa")), ("fundo_cor", None), ("fundo_tipo", Some("capa")),
+            ("fundo_efeito", Some("rodizio")), ("anel", Some("sim")), ("esferas", Some("sim")),
+            ("clipe_cor", Some("45")), ("painel_solidez", Some("90")),
+        ]),
+        "custom" => {
+            if let Ok(content) = std::fs::read_to_string(presets_file()) {
+                let pairs: Vec<(String, String)> = content.trim_start_matches('\u{feff}').lines()
+                    .filter_map(|l| l.split_once('='))
+                    .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+                    .filter(|(k, _)| KEYS.contains(&k.as_str()) || matches!(k.as_str(), "estilo" | "cor" | "fundo_tipo" | "clipe" | "lyrics" | "art_motion" | "music_tunnel"))
+                    .collect();
+                let refs: Vec<(&str, Option<&str>)> = pairs.iter().map(|(k, v)| (k.as_str(), (!v.is_empty()).then_some(v.as_str()))).collect();
+                if !refs.is_empty() { settings::set_many(&refs); }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Persist the current visual configuration to `presets.ini` so it can be restored anytime.
+pub fn save_custom_preset() {
+    let mut all: Vec<&str> = KEYS.to_vec();
+    all.extend(["estilo", "cor", "fundo_tipo", "clipe", "lyrics", "art_motion", "music_tunnel"]);
+    let mut out = String::new();
+    for key in all {
+        if let Some(v) = text(key) {
+            out.push_str(&format!("{key}={v}\r\n"));
+        }
+    }
+    let tmp = presets_file().with_extension("tmp");
+    if std::fs::write(&tmp, out).is_ok() {
+        let _ = std::fs::rename(&tmp, presets_file());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_list_has_no_duplicates() {
+        let mut seen = std::collections::HashSet::new();
+        for k in KEYS { assert!(seen.insert(k), "duplicate key {k}"); }
+    }
+}

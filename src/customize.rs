@@ -1,6 +1,6 @@
 //! Janela Personalizar: cada mudanca vai para o settings.ini e o fundo 3D aplica na hora.
 //! Desenhada aqui mesmo, no jeito do Windows 11, claro ou escuro; so existe na memoria enquanto esta aberta.
-use crate::{app, design::*, gfx::*, settings, t, theme::Rgb, widget::{SCENERIES, TITLES}};
+use crate::{app, design::*, gfx::*, settings, t, tf, theme::Rgb, widget::{SCENERIES, TITLES}};
 use std::cell::RefCell;
 use windows::{Win32::{Foundation::*, Graphics::{Direct2D::ID2D1PathGeometry, Dwm::*, Gdi::*}, System::{Com::*, DataExchange::*, LibraryLoader::GetModuleHandleW, Memory::*, Ole::CF_UNICODETEXT, Registry::*}, UI::{HiDpi::GetDpiForWindow, Input::KeyboardAndMouse::*, Shell::{Common::COMDLG_FILTERSPEC, *}, WindowsAndMessaging::*}}, core::*};
 
@@ -21,7 +21,7 @@ enum Kind {
     Auto, Dots,
 }
 #[derive(Clone, Copy)]
-enum Run { Places, Pick, Restore, ClearCache }
+enum Run { Places, Pick, Restore, ClearCache, SavePreset }
 struct Item { kind: Kind, name: &'static str, y: f64, h: f64 }
 
 struct Win {
@@ -93,15 +93,21 @@ pub fn open() {
 fn items() -> Vec<Item> {
     use Kind::*;
     let i = |kind: Kind, en: &'static str, pt: &'static str| Item { kind, name: t(en, pt), y: 0.0, h: 0.0 };
+    let i3 = |kind: Kind, en: &'static str, pt: &'static str, fr: &'static str| Item { kind, name: tf(en, pt, fr), y: 0.0, h: 0.0 };
     let l = |v: &[(&'static str, &'static str, &'static str)]| v.iter().map(|(e, p, k)| (t(e, p), *k)).collect::<List>();
     vec![
         i(Note, "With the 3D backdrop on, changes show on the desktop right away. Minimize other windows to watch them.", "Com o fundo 3D ligado, as mudanças aparecem na hora na área de trabalho. Minimize as outras janelas para acompanhar."),
-        i(Head, "General", "Geral"),
-        i(Choice("fundo", l(&[("Off", "Desligado", "desligado"), ("Calm", "Calmo", "calmo"), ("Strong", "Forte", "forte"), ("Still", "Parado", "parado")])), "3D backdrop", "Fundo 3D"),
-        i(SwitchOff("lyrics"), "Lyrics", "Letras"),
-        i(SwitchOff("art_motion"), "Motion artwork", "Capa animada"),
-        i(SwitchOff("music_tunnel"), "Music tunnel", "Túnel musical"),
-        i(Auto, "Color", "Cor"),
+        i3(Head, "General", "Geral", "Général"),
+        i3(Choice("fundo", l(&[("Off", "Desligado", "desligado"), ("Calm", "Calmo", "calmo"), ("Strong", "Forte", "forte"), ("Still", "Parado", "parado")])), "3D backdrop", "Fundo 3D", "Fond 3D"),
+        i3(Choice("backdrop_monitor", l(&[("Primary", "Principal", "primary"), ("Monitor 1", "Monitor 1", "1"), ("Monitor 2", "Monitor 2", "2"), ("Monitor 3", "Monitor 3", "3"), ("Monitor 4", "Monitor 4", "4")])), "Monitor", "Monitor", "Écran"),
+        i3(Choice("theme_preset", l(&[("Default", "Padrão", "default"), ("Minimal", "Minimal", "minimal"), ("Glass", "Glass", "glass"), ("Cinema", "Cinema", "cinema"), ("Cover Match", "Cor da capa", "cover_match"), ("Saved custom", "Personalizado", "custom")])), "Preset", "Predefinição", "Thème"),
+        i3(Push(Run::SavePreset), "Save current look as preset", "Salvar visual atual", "Sauvegarder le thème actuel"),
+        i3(SwitchOff("lyrics"), "Lyrics", "Letras", "Paroles"),
+        i3(Choice("card_lyrics_lines", l(&[("1 line", "1 linha", "1"), ("3 lines", "3 linhas", "3")])), "Card lyrics", "Letras no cartão", "Paroles (carte)"),
+        i3(SwitchOff("art_motion"), "Motion artwork", "Capa animada", "Pochette animée"),
+        i3(SwitchOff("music_tunnel"), "Music tunnel", "Túnel musical", "Tunnel musical"),
+        i3(SwitchOff("other_player_extras"), "Extras for other players", "Extras em outros players", "Extras autres lecteurs"),
+        i3(Auto, "Color", "Cor", "Couleur"),
         i(Dots, "", ""),
         i(Write("fundo_cor", 7), "Color code", "Código da cor"),
         i(Push(Run::Places), "Reset positions", "Voltar tudo ao lugar padrão"),
@@ -145,7 +151,7 @@ fn items() -> Vec<Item> {
 }
 
 /// Valor quando o settings.ini nao diz nada.
-fn normal(key: &str) -> &'static str { match key { "fundo" => "desligado", "fundo_tipo" => "paisagem", "fundo_ajuste" => "preencher", "fundo_efeito" => "rodizio", _ => "inferiordireito" } }
+fn normal(key: &str) -> &'static str { match key { "fundo" => "desligado", "fundo_tipo" => "paisagem", "fundo_ajuste" => "preencher", "fundo_efeito" => "rodizio", "backdrop_monitor" => "primary", "theme_preset" => "default", "card_lyrics_lines" => "1", _ => "inferiordireito" } }
 
 unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if msg == WM_DESTROY { if let Some(w) = WIN.take() { w.flush_all() } return LRESULT(0) }
@@ -178,7 +184,14 @@ impl Win {
     fn choose(&mut self, i: usize, n: usize) {
         let Kind::Choice(key, list) = &self.items[i].kind else { return };
         let (key, v) = (*key, list[n.min(list.len() - 1)].1);
-        if key == "fundo_tipo" { set_scenery(match v { "imagem" => Scenery::Image, "capa" => Scenery::Cover, "original" => Scenery::Original, _ => Scenery::Land }) } else { self.later(key, Some(v.into())) }
+        if key == "fundo_tipo" {
+            set_scenery(match v { "imagem" => Scenery::Image, "capa" => Scenery::Cover, "original" => Scenery::Original, _ => Scenery::Land })
+        } else if key == "theme_preset" {
+            apply_preset(v);
+            settings::set("theme_preset", Some(v));
+        } else {
+            self.later(key, Some(v.into()))
+        }
     }
 
     fn slide(&mut self, i: usize, to: i32) {
@@ -202,6 +215,7 @@ impl Win {
             Kind::Choice(key, list) => { let n = self.index(key, list); self.drop = if self.drop.is_some() { None } else { Some((i, n)) } }
             Kind::Push(Run::Places) => self.clear(&["fundo_lugar", "nome_x", "nome_y"]),
             Kind::Push(Run::ClearCache) => crate::cache::clear(),
+            Kind::Push(Run::SavePreset) => { save_custom_preset(); settings::set("theme_preset", Some("custom")); }
             Kind::Push(Run::Restore) => self.clear(&KEYS),
             Kind::Push(Run::Pick) => app::pick(),
             _ => {}
@@ -303,7 +317,16 @@ impl Win {
                         g.clip(rc(x + 8.0, y, w - 16.0, h), || { if let Some(l) = &full { g.write(&full, x + 11.0 - shift, mid - l.height() / 2.0, ink, 1.0, true) } });
                         if self.focus == Some(i) { g.rect(rc(x + 11.5 + wide - shift, mid - 9.0, 1.0, 18.0), 0.0, ink, 1.0); g.rect(rc(x + 1.0, y + h - 2.0, w - 2.0, 2.0), 1.0, a, 1.0) }
                     }
-                    Kind::Push(_) => { field(x, w); let t = g.text(it.name, &self.font, 14.0, false, None, w, 1.0); if let Some(l) = &t { g.write(&t, x + (w - l.width) / 2.0, mid - l.height() / 2.0, ink, 1.0, true) } }
+                    Kind::Push(run) => {
+                        field(x, w);
+                        let owned;
+                        let label = if matches!(run, Run::ClearCache) {
+                            owned = format!("{} ({})", it.name, crate::cache::size_label());
+                            owned.as_str()
+                        } else { it.name };
+                        let t = g.text(label, &self.font, 14.0, false, None, w, 1.0);
+                        if let Some(l) = &t { g.write(&t, x + (w - l.width) / 2.0, mid - l.height() / 2.0, ink, 1.0, true) }
+                    }
                 }
                 if self.keys && self.focus == Some(i) { g.line(rc(x - 3.0, y - 3.0, w + 6.0, h + 6.0), 6.0, g.linear(pt(0.0, 0.0), pt(1.0, 0.0), &[(0.0, ink, 1.0)]), 2.0) }
             }

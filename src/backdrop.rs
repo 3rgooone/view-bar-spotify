@@ -18,7 +18,7 @@ struct Back {
     overlay_wall: Option<HWND>, overlay_pic: HWND, overlay_mouse: HWND, overlay_target: IDCompositionTarget,
     desktop: HWND, host: HWND, picture: HWND, mouse: HWND, parent: HANDLE, pid: u32,
     gpu: Gpu, target: IDCompositionTarget, scene: Scene, clip: Clip, videos: Videos, mirror: Mirror, pulse: volume::Pulse,
-    wide: i32, high: i32, scale: i32, origin: POINT, corner: (i32, i32),
+    wide: i32, high: i32, mon_pos: (i32, i32), scale: i32, origin: POINT, corner: (i32, i32),
     motion: Motion, design: Design, covered: bool, last: Instant, frames: u32, ticks: u32, wheel: i32, sync_wheel: i32,
     track: u32, title: String, since: Instant, down: (f64, f64), grab: (f64, f64), hit: Option<Do>, pressed: bool, dragging: bool, hand: bool,
     forced: Option<bool>, count: u32, counted: Instant, photo: Option<String>,
@@ -45,12 +45,77 @@ fn child(parent: HWND, class: PCWSTR, title: PCWSTR) -> Option<HWND> { unsafe { 
 fn refresh(desktop: HWND) { unsafe { SendMessageTimeoutW(desktop, 0x052C, WPARAM(0xD), LPARAM(1), SMTO_ABORTIFHUNG, 1000, None); } }
 fn screen() -> (i32, i32) { unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) } }
 
-fn frame_ms() -> u32 {
+fn enum_monitors() -> Vec<(RECT, String)> {
+    unsafe extern "system" fn cb(hmon: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> BOOL {
+        unsafe {
+            let out = &mut *(data.0 as *mut Vec<(RECT, String)>);
+            let mut info = MONITORINFOEXW { monitorInfo: MONITORINFO { cbSize: size_of::<MONITORINFOEXW>() as u32, ..Default::default() }, ..Default::default() };
+            if GetMonitorInfoW(hmon, &mut info.monitorInfo).as_bool() {
+                let end = info.szDevice.iter().position(|&c| c == 0).unwrap_or(info.szDevice.len());
+                out.push((info.monitorInfo.rcMonitor, String::from_utf16_lossy(&info.szDevice[..end])));
+            }
+        }
+        true.into()
+    }
+    let mut list = vec![];
+    unsafe { let _ = EnumDisplayMonitors(None, None, Some(cb), LPARAM(&mut list as *mut _ as isize)); }
+    if list.is_empty() {
+        let (w, h) = screen();
+        list.push((RECT { left: 0, top: 0, right: w, bottom: h }, String::new()));
+    }
+    list
+}
+
+fn target_monitor() -> (RECT, String) {
+    let list = enum_monitors();
+    if let Some(raw) = settings::text("backdrop_monitor")
+        && let Ok(idx) = raw.trim().parse::<usize>()
+        && idx >= 1
+        && let Some(m) = list.get(idx - 1)
+    {
+        return m.clone();
+    }
+    list.iter().find(|(r, _)| r.left == 0 && r.top == 0).cloned().unwrap_or_else(|| list[0].clone())
+}
+
+fn refresh_hz(device: &str) -> u32 {
+    if device.is_empty() { return 60 }
+    let mut dm = DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() };
+    let name = HSTRING::from(device);
+    let ok = unsafe { EnumDisplaySettingsW(PCWSTR(name.as_ptr()), ENUM_CURRENT_SETTINGS, &mut dm) }.as_bool();
+    if ok && dm.dmDisplayFrequency >= 30 && dm.dmDisplayFrequency <= 240 { dm.dmDisplayFrequency } else { 60 }
+}
+
+pub(crate) fn monitors_summary() -> String {
+    enum_monitors().into_iter().enumerate().map(|(i, (r, dev))| {
+        format!("  [{}] {}x{} at ({},{}) @ {} Hz", i + 1, r.right - r.left, r.bottom - r.top, r.left, r.top, refresh_hz(&dev))
+    }).collect::<Vec<_>>().join("\n")
+}
+
+fn frame_pace(hz: u32, on_battery: bool) -> (u32, u32) {
+    if on_battery { return (33, 0) }
+    if hz <= 60 { return (10, 12) }
+    let step = (1000 / hz.clamp(60, 240)).max(4);
+    (step.saturating_sub(2).max(4), step.saturating_sub(1).max(4))
+}
+
+fn current_pace(hz: u32) -> (u32, u32) {
     use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
     let mut ps = SYSTEM_POWER_STATUS::default();
-    // A 10 ms timer paired with a 12 ms minimum interval in frame() avoids
-    // skipping Windows clock ticks and holds ~60 fps on AC power.
-    if unsafe { GetSystemPowerStatus(&mut ps) }.is_ok() && ps.ACLineStatus == 0 { 33 } else { 10 }
+    let on_battery = unsafe { GetSystemPowerStatus(&mut ps) }.is_ok() && ps.ACLineStatus == 0;
+    frame_pace(hz, on_battery)
+}
+
+fn frame_ms() -> u32 {
+    current_pace(refresh_hz(&target_monitor().1)).0
+}
+
+#[test]
+fn frame_pace_values() {
+    assert_eq!(frame_pace(60, true), (33, 0));
+    assert_eq!(frame_pace(60, false), (10, 12));
+    assert_eq!(frame_pace(120, false), (6, 7));
+    assert_eq!(frame_pace(144, false), (4, 5));
 }
 
 fn covers_primary(r: RECT, wide: i32, high: i32) -> bool {
@@ -101,12 +166,12 @@ fn live_wallpaper(desktop: HWND, wide: i32, high: i32) -> bool {
     }
 }
 
-/// Detects a top-level live wallpaper window sitting above `desktop` (e.g. Sucrose,
-/// Lively Wallpaper, or floating Wallpaper Engine renderers that do not attach inside
-/// WinRust's `rs-wpe-wall` container). Matches only full-primary, non-topmost
-/// `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE` windows from another process, skips the
-/// NVIDIA overlay (`CEF-OSC-WIDGET`), and stops at the first normal program window
-/// so the backdrop can never sit above an application.
+/// Detects a top-level live wallpaper window sitting above `desktop` for
+/// third-party renderers that do not attach inside WinRust's `rs-wpe-wall`
+/// container. Matches only full-primary, non-topmost `WS_EX_TOOLWINDOW |
+/// WS_EX_NOACTIVATE` windows from another process, skips the GPU overlay
+/// (`CEF-OSC-WIDGET`), and stops at the first normal program window so the
+/// backdrop can never sit above an application.
 fn overlay_wallpaper(desktop: HWND, wide: i32, high: i32) -> Option<HWND> {
     unsafe {
         let mut shell_pid = 0;
@@ -163,8 +228,9 @@ pub fn run(pid: u32) -> Result<()> {
         // The scene belongs above all wallpaper hosts but below desktop icons.
         // A WorkerW may contain a full-screen live renderer above its children.
         let host = desktop;
-        let (wide, high) = screen();
-        let mut origin = POINT::default(); // canto do monitor principal dentro da area de trabalho
+        let (mon, mon_dev) = target_monitor();
+        let (wide, high) = (mon.right - mon.left, mon.bottom - mon.top);
+        let mut origin = POINT { x: mon.left, y: mon.top }; // monitor corner inside desktop client space
         let _ = ScreenToClient(host, &mut origin);
         let style = WS_CHILD | WS_CLIPSIBLINGS;
         let picture = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, CLASS, w!("View Bar Spotify backdrop"), WS_CHILD, origin.x, origin.y, wide, high, Some(host), None, Some(inst), None)?;
@@ -172,10 +238,11 @@ pub fn run(pid: u32) -> Result<()> {
         let mouse = CreateWindowExW(WS_EX_LAYERED, CLASS, w!("View Bar Spotify mouse"), style, 0, 0, 10, 10, Some(host), None, Some(inst), None)?;
         SetLayeredWindowAttributes(mouse, COLORREF(0), 1, LWA_ALPHA)?;
         let over_ex = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
-        let overlay_pic = CreateWindowExW(over_ex | WS_EX_TRANSPARENT | WS_EX_NOREDIRECTIONBITMAP, CLASS, w!("View Bar Spotify overlay backdrop"), WS_POPUP, 0, 0, wide, high, None, None, Some(inst), None)?;
+        let overlay_pic = CreateWindowExW(over_ex | WS_EX_TRANSPARENT | WS_EX_NOREDIRECTIONBITMAP, CLASS, w!("View Bar Spotify overlay backdrop"), WS_POPUP, mon.left, mon.top, wide, high, None, None, Some(inst), None)?;
         let _ = SetLayeredWindowAttributes(overlay_pic, COLORREF(0), 255, LWA_ALPHA);
-        let overlay_mouse = CreateWindowExW(over_ex, CLASS, w!("View Bar Spotify overlay mouse"), WS_POPUP, 0, 0, 10, 10, None, None, Some(inst), None)?;
+        let overlay_mouse = CreateWindowExW(over_ex, CLASS, w!("View Bar Spotify overlay mouse"), WS_POPUP, mon.left, mon.top, 10, 10, None, None, Some(inst), None)?;
         let _ = SetLayeredWindowAttributes(overlay_mouse, COLORREF(0), 1, LWA_ALPHA);
+        let _ = mon_dev;
 
         let gpu = Gpu::new(wide as u32, high as u32)?;
         let target = gpu.place(picture)?;
@@ -197,7 +264,7 @@ pub fn run(pid: u32) -> Result<()> {
         let mut b = Back {
             desktop, host, picture, mouse, parent: OpenProcess(PROCESS_SYNCHRONIZE, false, pid).unwrap_or_default(), pid,
             gpu, target, scene, clip: Clip::default(), videos: Videos::new(), mirror: Mirror::new(desktop, wide, high), pulse: Default::default(),
-            wide, high, scale: main_dpi(), origin, corner: (0, 0),
+            wide, high, mon_pos: (mon.left, mon.top), scale: main_dpi(), origin, corner: (0, 0),
             motion: Motion::load(), design, covered: false, last: now, frames: 0, ticks: 0, wheel: 0, sync_wheel: 0,
             track: u32::MAX, title: String::new(), since: now, down: (0.0, 0.0), grab: (0.0, 0.0), hit: None, pressed: false, dragging: false, hand: false,
             #[cfg(debug_assertions)] test_cinema: None,
@@ -433,7 +500,7 @@ impl Back {
         unsafe {
             let active = if self.overlay_wall.is_some() {
                 let _ = ShowWindow(self.mouse, SW_HIDE);
-                let _ = SetWindowPos(self.overlay_mouse, None, x, y, w.max(0), h.max(0), flags | SWP_NOZORDER | SWP_NOOWNERZORDER);
+                let _ = SetWindowPos(self.overlay_mouse, None, self.mon_pos.0 + x, self.mon_pos.1 + y, w.max(0), h.max(0), flags | SWP_NOZORDER | SWP_NOOWNERZORDER);
                 self.overlay_mouse
             } else {
                 let _ = ShowWindow(self.overlay_mouse, SW_HIDE);
@@ -501,7 +568,8 @@ impl Back {
 
     fn frame(&mut self) {
         let elapsed = self.last.elapsed();
-        if frame_ms() <= 10 && elapsed < Duration::from_millis(12) { return }
+        let min_ms = current_pace(refresh_hz(&target_monitor().1)).1;
+        if min_ms > 0 && elapsed < Duration::from_millis(min_ms as u64) { return }
         let dt = elapsed.as_secs_f64().min(0.1);
         self.last = Instant::now();
         self.frames += 1;
@@ -547,7 +615,8 @@ impl Back {
     /// Duas vezes por segundo: coberto por janelas? configuracao mudou? o widget ainda esta aberto?
     fn check(&mut self) {
         unsafe {
-            if WaitForSingleObject(self.parent, 0) != WAIT_TIMEOUT || Motion::load() == Motion::Off || !IsWindow(Some(self.host)).as_bool() || screen() != (self.wide, self.high) || main_dpi() != self.scale { return PostQuitMessage(0) }
+            let (mon, _) = target_monitor();
+            if WaitForSingleObject(self.parent, 0) != WAIT_TIMEOUT || Motion::load() == Motion::Off || !IsWindow(Some(self.host)).as_bool() || (mon.right - mon.left, mon.bottom - mon.top) != (self.wide, self.high) || (mon.left, mon.top) != self.mon_pos || main_dpi() != self.scale { return PostQuitMessage(0) }
         }
         // The shell can recreate or re-show its icon list while the clip is active.
         // Reconcile on the existing timer, including when another window covers us.

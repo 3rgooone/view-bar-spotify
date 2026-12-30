@@ -588,13 +588,28 @@ impl Card {
             y += self.texts[1].as_ref().map_or(0.0, |t| t.height()) + 2.0;
             g.write(&self.texts[2], 126.0, y, th.dim, 1.0, false);
             y += self.texts[2].as_ref().map_or(0.0, |t| t.height()) + 5.0;
-            if m.spotify() && settings::text("lyrics").as_deref() == Some("sim") && !self.lines.is_empty() && y <= 96.0 {
+            let allow_extras = m.spotify() || settings::text("other_player_extras").as_deref() == Some("sim");
+            if allow_extras && settings::text("lyrics").as_deref() == Some("sim") && !self.lines.is_empty() && y <= 96.0 {
                 let pos = (m.end as f64 * m.part()) as i64;
                 let idx = self.lines.partition_point(|l| l.0 <= pos).saturating_sub(1);
-                if let Some((line_start, line)) = self.lines.get(idx) && !line.is_empty() {
+                let three = settings::text("card_lyrics_lines").as_deref() == Some("3");
+                let max_w = 202.0;
+                if three {
+                    let base_y = y.max(66.0).min(76.0);
+                    for (slot, offset) in [(-1i32, 0.0), (0, 14.0), (1, 28.0)] {
+                        let target = idx as i32 + slot;
+                        if target < 0 { continue }
+                        if let Some((_, line)) = self.lines.get(target as usize) && !line.is_empty() {
+                            let active = slot == 0;
+                            let lt = g.text(line, &app.font, if active { 11.0 } else { 9.5 }, active, Some(13.0), max_w, 1.0);
+                            g.clip(rc(126.0, base_y + offset - 1.0, max_w, 14.0), || {
+                                g.write(&lt, 126.0, base_y + offset, if active { app.accent } else { th.dim }, if active { 0.98 } else { 0.72 }, false);
+                            });
+                        }
+                    }
+                } else if let Some((line_start, line)) = self.lines.get(idx) && !line.is_empty() {
                     let full_t = g.text(line, &app.font, 12.0, true, Some(16.0), 1000.0, 1.0);
                     let width = full_t.as_ref().map_or(0.0, |t| t.width);
-                    let max_w = 202.0;
                     let ly = y.max(76.0).min(96.0);
                     let elapsed = ((pos - *line_start).max(0) as f64 / 1e7).max(0.0);
                     let shift = if width > max_w { slide(elapsed, width - max_w) } else { 0.0 };
