@@ -81,12 +81,10 @@ pub fn apple(title: &str, artist: &str) -> Result<String> {
     });
     let mut any_ok = false;
     let mut best = String::new();
-    for res in results {
-        if let Some(url) = res {
-            any_ok = true;
-            if !url.is_empty() && (best.is_empty() || video_width(&url) > video_width(&best)) {
-                best = url;
-            }
+    for url in results.into_iter().flatten() {
+        any_ok = true;
+        if !url.is_empty() && (best.is_empty() || video_width(&url) > video_width(&best)) {
+            best = url;
         }
     }
     if !any_ok { return Err(Error::from_hresult(HRESULT(0x80004005u32 as i32))) }
@@ -492,7 +490,7 @@ fn motion_block(block: &str) -> Option<String> {
     for (i,c) in block.char_indices() {
         if escaped { escaped=false; continue }
         if quoted && c == '\\' { escaped=true; continue }
-        if c == '"' { quoted=!quoted; continue }
+        if c == '"' { quoted = !quoted; continue }
         if quoted { continue }
         if c == '{' { depth+=1 }
         if c == '}' {

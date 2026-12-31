@@ -634,7 +634,7 @@ impl Card {
                 let three = settings::text("card_lyrics_lines").as_deref() == Some("3");
                 let max_w = 202.0;
                 if three {
-                    let base_y = y.max(66.0).min(76.0);
+                    let base_y = y.clamp(66.0, 76.0);
                     for (slot, offset) in [(-1i32, 0.0), (0, 14.0), (1, 28.0)] {
                         let target = idx as i32 + slot;
                         if target < 0 { continue }
@@ -649,7 +649,7 @@ impl Card {
                 } else if let Some((line_start, line)) = self.lines.get(idx) && !line.is_empty() {
                     let full_t = g.text(line, &app.font, 12.0, true, Some(16.0), 1000.0, 1.0);
                     let width = full_t.as_ref().map_or(0.0, |t| t.width);
-                    let ly = y.max(76.0).min(96.0);
+                    let ly = y.clamp(76.0, 96.0);
                     let elapsed = ((pos - *line_start).max(0) as f64 / 1e7).max(0.0);
                     let shift = if width > max_w { slide(elapsed, width - max_w) } else { 0.0 };
                     g.clip(rc(126.0, ly - 1.0, max_w, 20.0), || {

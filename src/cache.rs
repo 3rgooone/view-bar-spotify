@@ -6,6 +6,7 @@ use std::{fs, path::{Path, PathBuf}, time::{Duration, SystemTime}};
 const MAX_ENTRY_BYTES: usize = 2_000_000;
 const DEFAULT_QUOTA_MB: u64 = 250;
 const TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn hash_key(kind: &str, key: &str) -> String {
     let mut h = 0xcbf29ce484222325u64;
@@ -110,9 +111,12 @@ pub fn set(kind: &str, key: &str, value: &str) {
     if let Some(parent) = p.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let tmp = p.with_extension("tmp");
+    let id = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = p.with_extension(format!("{id}.tmp"));
     if fs::write(&tmp, value).is_ok() {
-        let _ = fs::rename(&tmp, &p);
+        if fs::rename(&tmp, &p).is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
         prune();
     }
 }

@@ -208,7 +208,7 @@ impl Win {
     fn flush(&mut self) {
         unsafe { let _ = KillTimer(Some(self.hwnd), 1); }
         self.flush_all();
-        let motion = self.wait.iter().any(|w| w.0 == "fundo");
+        let motion = self.wait.iter().any(|w| matches!(w.0, "fundo" | "backdrop_monitor"));
         self.wait.clear();
         if motion { app::keep() }
     }

@@ -379,7 +379,7 @@ impl Back {
                 let click = !self.dragging && far(here(self), self.down) < 25.0;
                 self.drop();
                 unsafe { let _ = ReleaseCapture(); }
-                if click && self.hit.is_none() { if self.scene.toggle_at(&self.gpu, self.down) { self.show_clip(); } }
+                if click && self.hit.is_none() && self.scene.toggle_at(&self.gpu, self.down) { self.show_clip(); }
                 if click && let Some(d) = self.hit.take() { media::send(d) }
             }
             WM_CAPTURECHANGED => self.drop(), // perdeu o mouse no meio (Alt+Tab, tela de senha): solta o painel
@@ -488,6 +488,17 @@ impl Back {
         }
     }
 
+    fn hit_signature(rects: &[(f64, f64, f64, f64)], fullscreen: bool) -> u64 {
+        let mut sig = 0xcbf29ce484222325u64;
+        for &(rl, rt, rr, rb) in rects {
+            for v in [rl as i32, rt as i32, rr as i32, rb as i32] {
+                sig ^= v as u64;
+                sig = sig.wrapping_mul(0x100000001b3);
+            }
+        }
+        sig ^ (fullscreen as u64)
+    }
+
     fn place_mouse(&mut self) {
         let fullscreen = self.cinema && !self.icons_visible;
         let (l, t, r, b) = if fullscreen { (0.0,0.0,self.wide as f64,self.high as f64) } else { self.scene.hit_area() };
@@ -496,14 +507,7 @@ impl Back {
         let show = fullscreen || self.scene.has_panel();
         let flags = SWP_NOACTIVATE | if show { SWP_SHOWWINDOW } else { SWP_HIDEWINDOW };
         let rects = if fullscreen { vec![] } else { self.scene.hit_rects() };
-        let mut sig = 0xcbf29ce484222325u64;
-        for &(rl, rt, rr, rb) in &rects {
-            for v in [rl as i32, rt as i32, rr as i32, rb as i32] {
-                sig ^= v as u64;
-                sig = sig.wrapping_mul(0x100000001b3);
-            }
-        }
-        self.hit_sig = sig ^ (fullscreen as u64);
+        self.hit_sig = Self::hit_signature(&rects, fullscreen);
         unsafe {
             let active = if self.overlay_wall.is_some() {
                 let _ = ShowWindow(self.mouse, SW_HIDE);
@@ -591,7 +595,9 @@ impl Back {
         self.mirror.step(dt);
         let mut p = POINT::default();
         unsafe { let _ = GetCursorPos(&mut p); }
-        let inside = p.x >= 0 && p.y >= 0 && p.x < self.wide && p.y < self.high;
+        let lx = p.x - self.mon_pos.0;
+        let ly = p.y - self.mon_pos.1;
+        let inside = lx >= 0 && ly >= 0 && lx < self.wide && ly < self.high;
         let at = |v: i32, n: i32| if inside { v as f64 * 2.0 / n as f64 - 1.0 } else { 0.0 };
         let force = match self.motion { Motion::Strong => 2.2, Motion::Still => 0.0, _ => 1.0 };
         let beat = self.pulse.step(dt);
@@ -605,7 +611,7 @@ impl Back {
             self.layers(); self.place_mouse();
         }
         let clip = self.clip.image().filter(|_| self.design.clip);
-        self.scene.step(dt, at(p.x, self.wide), at(p.y, self.high), force, beat, self.mirror.on() || clip.is_some());
+        self.scene.step(dt, at(lx, self.wide), at(ly, self.high), force, beat, self.mirror.on() || clip.is_some());
         let cover = if self.mirror.on() { Cover::Behind }
             else if let Some((t,a)) = clip { Cover::Clip(t,a) }
             else if self.design.scenery == Scenery::Original && (self.wallpaper_live || self.overlay_wall.is_some()) { Cover::Wallpaper }
@@ -658,13 +664,7 @@ impl Back {
         self.scene.show_time();
         if !self.pressed && !(self.cinema && !self.icons_visible) {
             let rects = self.scene.hit_rects();
-            let mut sig = 0xcbf29ce484222325u64;
-            for &(rl, rt, rr, rb) in &rects {
-                for v in [rl as i32, rt as i32, rr as i32, rb as i32] {
-                    sig ^= v as u64;
-                    sig = sig.wrapping_mul(0x100000001b3);
-                }
-            }
+            let sig = Self::hit_signature(&rects, false);
             let (l, t, r, b) = self.scene.hit_area();
             let (nx, ny) = ((l as i32).max(0), (t as i32).max(0));
             let (nw, nh) = ((r as i32).min(self.wide) - nx, (b as i32).min(self.high) - ny);
@@ -696,7 +696,10 @@ impl Back {
             let _ = CloseDesktop(d);
             (0..54).any(|i| {
                 let (x, y) = (i % 9, i / 9);
-                let h = WindowFromPoint(POINT { x: (2 * x + 1) * self.wide / 18, y: (2 * y + 1) * (self.high - 40) / 12 });
+                let h = WindowFromPoint(POINT {
+                    x: self.mon_pos.0 + (2 * x + 1) * self.wide / 18,
+                    y: self.mon_pos.1 + (2 * y + 1) * (self.high - 40) / 12,
+                });
                 if h.is_invalid() { return false }
                 let root = GetAncestor(h, GA_ROOT);
                 root == self.desktop

@@ -52,7 +52,7 @@ fn current() -> (String, String) {
     let looks = read("windows-looks.txt");
     // tab + nome = estilo pronto; sem tab = aparencia salva em themes.txt (nome, estilo, opacidade, cores)
     let find = |key: &str| -> Option<(String, String)> {
-        let name = looks.lines().filter_map(|l| l.split_once('=')).filter(|p| p.0 == key).next_back()?.1;
+        let name = looks.lines().filter_map(|l| l.split_once('=')).rfind(|p| p.0 == key)?.1;
         if let Some(ready) = name.strip_prefix('\t') { return palette(ready).map(|_| (ready.into(), String::new())) }
         if name.is_empty() { return None }
         read("themes.txt").lines().map(|l| l.split('\t').collect::<Vec<_>>()).find(|p| p.len() >= 3 && p[0] == name)

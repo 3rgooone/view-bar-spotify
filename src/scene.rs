@@ -43,7 +43,7 @@ fn opposite(c: Rgb) -> Rgb {
     if d < 14.0 { return mix(c, WHITE, 0.32) }
     let h = if d == 0.0 { 0.0 } else if max == r { ((g - b) / d + 6.0) % 6.0 } else if max == g { (b - r) / d + 2.0 } else { (r - g) / d + 4.0 };
     let h = (h + 0.55) % 6.0;
-    let f = |n: f64| { let k = (n + h) % 6.0; (255.0 * (1.0 - 0.72 * k.min(4.0 - k).min(1.0).max(0.0))) as u8 };
+    let f = |n: f64| { let k = (n + h) % 6.0; (255.0 * (1.0 - 0.72 * k.min(4.0 - k).clamp(0.0, 1.0))) as u8 };
     mix(c, Rgb(f(5.0), f(3.0), f(1.0)), 0.55)
 }
 
@@ -798,7 +798,7 @@ pub struct Scene {
     art_rx: Option<Receiver<Option<Pic>>>, online_pic: Option<Pic>, art_asked: bool,
     verse_candidates: Vec<VerseCandidate>, verse_selected: Option<usize>, verse_duration: i64, backing: Vec<bool>, opposite: Vec<bool>, fetch: Option<Receiver<VerseCandidate>>, requested: bool, verse: Option<Sprite>, verse_hover: Option<usize>, verse_hover_boxes: Vec<(f64,f64,f64,f64,usize)>, verse_hits: Vec<(f64,f64,f64,f64,i64)>, verse_heights: Vec<Option<f64>>, advance_ms: i32, scroll_head: usize, scroll_rows: f64, shift: f64, word_tick: i64,
     motion_start: Option<Instant>, pub animate: bool, motion_cfg: bool, pub motion_player: crate::clip::Clip, motion_rx: Option<Receiver<crate::clip::MotionEvent>>, motion_failed: bool,
-    lyrics: bool, lyrics_cfg: bool, lines: Vec<(i64,String)>, line: usize,
+    lyrics: bool, lyrics_cfg: bool, offset_cfg: Option<i32>, lines: Vec<(i64,String)>, line: usize,
     w: f64, h: f64, k: f64, p: f64, n: f64, pub middle: bool,
     o: Option<Design>, m: Arc<Snap>, shapes: Shapes, face: String,
     c: Colors, from: Rgb, to: Rgb, to_secondary: Option<Rgb>, fade: f64, dirty: Dirty,
@@ -832,7 +832,7 @@ impl Scene {
         Ok(Scene {
             art_rx: None, online_pic: None, art_asked: false,
             verse_candidates: vec![], verse_selected: None, verse_duration: -1, backing: vec![], opposite: vec![], fetch: None, requested: false, verse: None, verse_hover: None, verse_hover_boxes: vec![], verse_hits: vec![], verse_heights: vec![], advance_ms: 0, scroll_head: 0, scroll_rows: 1.0, shift: 0.0, word_tick: -1, motion_start: None, motion_player: Default::default(), motion_rx: None, motion_failed: false, animate: init_motion, motion_cfg: init_motion,
-            lyrics: init_lyrics, lyrics_cfg: init_lyrics, lines: vec![], line: 0,
+            lyrics: init_lyrics, lyrics_cfg: init_lyrics, offset_cfg: crate::settings::text("lyrics_offset_ms").and_then(|v| v.parse::<i32>().ok()), lines: vec![], line: 0,
             w, h, k, p: k, n: k, middle: true, o: None, m: Default::default(), shapes, face: gpu.g.font(&["Segoe UI Variable Display".into(), "Segoe UI".into()]),
             c: Colors::of(PURPLE), from: PURPLE, to: PURPLE, to_secondary: None, fade: 1.0, dirty: Dirty::default(),
             panel: None, land: vec![], sky: None, low, orb: None, ring: None, clock: None, image: None, solid: BLACK, mode: Mode::Smoke,
@@ -1231,6 +1231,8 @@ impl Scene {
             self.line = 0;
             self.word = None;
             self.advance_ms = 0;
+            self.offset_cfg = None;
+            crate::settings::set("lyrics_offset_ms", None);
         }
         self.show_time();
         if keep_art && !song && self.shown == self.m.track { return }
@@ -1271,6 +1273,8 @@ impl Scene {
     pub fn adjust_sync(&mut self, direction: i32) -> bool {
         if !self.lyrics || self.lines.is_empty() { return false }
         self.advance_ms = (self.advance_ms+direction.signum()*50).clamp(-5000,5000);
+        self.offset_cfg = Some(self.advance_ms);
+        crate::settings::set("lyrics_offset_ms", Some(&self.advance_ms.to_string()));
         self.dirty.any = true;
         self.show_time();
         self.toast(format!("Lyrics {:+} ms",self.advance_ms));
@@ -1284,6 +1288,7 @@ impl Scene {
             if want_lyrics != self.lyrics {
                 self.lyrics = want_lyrics;
                 if self.lyrics && self.lines.is_empty() && self.fetch.is_none() { self.requested = false }
+                if !self.lyrics { self.verse_hits.clear(); self.verse_hover = None; self.verse_hover_boxes.clear(); }
                 self.dirty.text = true;
                 self.dirty.any = true;
             }
@@ -1302,8 +1307,10 @@ impl Scene {
             self.requested = true;
             self.fetch = Some(request_verses(&self.m));
         }
-        if let Some(off) = crate::settings::text("lyrics_offset_ms").and_then(|v| v.parse::<i32>().ok()) {
-            let clamped = off.clamp(-5000, 5000);
+        let raw_off = crate::settings::text("lyrics_offset_ms").and_then(|v| v.parse::<i32>().ok());
+        if raw_off != self.offset_cfg {
+            self.offset_cfg = raw_off;
+            let clamped = raw_off.unwrap_or(0).clamp(-5000, 5000);
             if clamped != self.advance_ms {
                 self.advance_ms = clamped;
                 self.dirty.any = true;
