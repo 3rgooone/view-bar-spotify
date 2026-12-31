@@ -112,6 +112,13 @@ pub fn save_custom_preset() {
     }
 }
 
+pub fn delete_custom_preset() {
+    let p = presets_file();
+    if p.is_file() {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

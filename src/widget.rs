@@ -181,7 +181,8 @@ impl Widget {
     fn target_pos(&self, bar: &bars::Bar) -> (i32, i32) {
         let s = bar.scale;
         let raw_x = self.group.unwrap_or(bar.tray) - self.offset.unwrap_or((6.0 * s) as i32) - self.w;
-        resolve_bar_pos(bar.rect, bar.monitor, bar.top, self.w, self.h, (self.wide * s) as i32, (8.0 * s) as i32, self.offset.is_some(), raw_x)
+        let mode = settings::text("bar_placement").unwrap_or_else(|| "auto".into());
+        resolve_bar_pos_mode(bar.rect, bar.monitor, bar.top, self.w, self.h, (self.wide * s) as i32, (8.0 * s) as i32, self.offset.is_some(), raw_x, &mode)
     }
 
     /// Mede o espaco livre ate os icones. Vale depois de duas leituras iguais, para um aviso passageiro nao contar.
@@ -482,22 +483,32 @@ impl Widget {
 }
 
 /// Universal placement for the taskbar music widget across full-width, floating, top, bottom,
-/// left/right-aligned, default, and horizontally dragged positions.
-fn resolve_bar_pos(bar: RECT, monitor: RECT, top: bool, w: i32, h: i32, pill_w: i32, gap: i32, has_offset: bool, raw_x: i32) -> (i32, i32) {
+/// left/right-aligned, default, and horizontally dragged positions, respecting `bar_placement`.
+fn resolve_bar_pos_mode(bar: RECT, monitor: RECT, top: bool, w: i32, h: i32, pill_w: i32, gap: i32, has_offset: bool, raw_x: i32, mode: &str) -> (i32, i32) {
     let bar_w = bar.right - bar.left;
     let mon_w = monitor.right - monitor.left;
     let floating = mon_w > 0 && bar_w < mon_w * 4 / 5;
-    if floating {
-        // Stay cleanly outside a floating dock even after dragging horizontally.
-        let min_x = monitor.left - (w - pill_w).max(0);
-        let max_x = (monitor.right - w).max(min_x);
-        let x = if has_offset { raw_x } else { bar.right - w }.clamp(min_x, max_x);
-        let y = if top { bar.bottom + gap } else { bar.top - h - gap };
-        (x, y)
-    } else {
-        let max_x = (bar.right - w).max(bar.left);
-        (raw_x.clamp(bar.left, max_x), bar.top)
+    let min_x = monitor.left - (w - pill_w).max(0);
+    let max_x = (monitor.right - w).max(min_x);
+    let float_x = if has_offset { raw_x } else { bar.right - w }.clamp(min_x, max_x);
+    match mode {
+        "above" => (float_x, bar.top - h - gap),
+        "below" => (float_x, bar.bottom + gap),
+        "inside" => {
+            let max_in = (bar.right - w).max(bar.left);
+            (raw_x.clamp(bar.left, max_in), bar.top)
+        }
+        _ if floating => (float_x, if top { bar.bottom + gap } else { bar.top - h - gap }),
+        _ => {
+            let max_in = (bar.right - w).max(bar.left);
+            (raw_x.clamp(bar.left, max_in), bar.top)
+        }
     }
+}
+
+#[cfg(test)]
+fn resolve_bar_pos(bar: RECT, monitor: RECT, top: bool, w: i32, h: i32, pill_w: i32, gap: i32, has_offset: bool, raw_x: i32) -> (i32, i32) {
+    resolve_bar_pos_mode(bar, monitor, top, w, h, pill_w, gap, has_offset, raw_x, "auto")
 }
 
 #[test]
@@ -522,6 +533,10 @@ fn resolve_bar_pos_handles_all_layouts() {
     let (_, y_slide) = resolve_bar_pos(dock_sliding, mon, false, 220, 48, 120, 8, false, 1200);
     assert_eq!(y_slide, 1052 - 48 - 8);
     assert!(y_slide + 48 <= dock_sliding.top, "widget must never enter a sliding floating dock");
+    // Explicit placement overrides.
+    assert_eq!(resolve_bar_pos_mode(full_bottom, mon, false, 220, 48, 120, 8, true, 1200, "above").1, 1032 - 48 - 8);
+    assert_eq!(resolve_bar_pos_mode(dock_top, mon, true, 220, 48, 120, 8, true, 1200, "below").1, 56 + 8);
+    assert_eq!(resolve_bar_pos_mode(dock_bottom, mon, false, 220, 48, 120, 8, true, 1200, "inside").1, 1024);
 }
 
 /// Os textos cortados deslizam ate o fim e voltam, a 30 px por segundo.

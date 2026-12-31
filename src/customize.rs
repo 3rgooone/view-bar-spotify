@@ -21,7 +21,7 @@ enum Kind {
     Auto, Dots,
 }
 #[derive(Clone, Copy)]
-enum Run { Places, Pick, Restore, ClearCache, SavePreset }
+enum Run { Places, Pick, Restore, ClearCache, SavePreset, DeletePreset, Diag }
 struct Item { kind: Kind, name: &'static str, y: f64, h: f64 }
 
 struct Win {
@@ -102,10 +102,13 @@ fn items() -> Vec<Item> {
         i3(Choice("backdrop_monitor", l(&[("Primary", "Principal", "primary"), ("Monitor 1", "Monitor 1", "1"), ("Monitor 2", "Monitor 2", "2"), ("Monitor 3", "Monitor 3", "3"), ("Monitor 4", "Monitor 4", "4")])), "Monitor", "Monitor", "Écran"),
         i3(Choice("theme_preset", l(&[("Default", "Padrão", "default"), ("Minimal", "Minimal", "minimal"), ("Glass", "Glass", "glass"), ("Cinema", "Cinema", "cinema"), ("Cover Match", "Cor da capa", "cover_match"), ("Saved custom", "Personalizado", "custom")])), "Preset", "Predefinição", "Thème"),
         i3(Push(Run::SavePreset), "Save current look as preset", "Salvar visual atual", "Sauvegarder le thème actuel"),
+        i3(Push(Run::DeletePreset), "Delete saved preset", "Apagar visual salvo", "Supprimer le thème sauvegardé"),
+        i3(Choice("bar_placement", l(&[("Auto", "Auto", "auto"), ("Always above bar", "Sempre acima", "above"), ("Always below bar", "Sempre abaixo", "below"), ("Inside bar", "Dentro da barra", "inside")])), "Widget position", "Posição do widget", "Position du widget"),
         i3(SwitchOff("lyrics"), "Lyrics", "Letras", "Paroles"),
         i3(Choice("card_lyrics_lines", l(&[("1 line", "1 linha", "1"), ("3 lines", "3 linhas", "3")])), "Card lyrics", "Letras no cartão", "Paroles (carte)"),
         i3(SwitchOff("art_motion"), "Motion artwork", "Capa animada", "Pochette animée"),
         i3(SwitchOff("music_tunnel"), "Music tunnel", "Túnel musical", "Tunnel musical"),
+        i3(Switch("tunnel_center"), "Tunnel center cover", "Capa central no túnel", "Pochette au centre"),
         i3(SwitchOff("other_player_extras"), "Extras for other players", "Extras em outros players", "Extras autres lecteurs"),
         i3(Auto, "Color", "Cor", "Couleur"),
         i(Dots, "", ""),
@@ -132,6 +135,7 @@ fn items() -> Vec<Item> {
         i(Head, "Music video", "Clipe da música"),
         i(Note, "The full video shows here while Spotify plays it: choose Switch to video in Spotify and keep its window open, not minimized. For a sharp picture, Spotify's miniplayer opens by itself and stays out of sight. Otherwise a preview of about 30 seconds plays, from Apple Music, when there is one. With the backdrop on Still, no video plays.", "O clipe inteiro aparece aqui enquanto o Spotify o toca: escolha Mudar para vídeo no Spotify e deixe a janela dele aberta, sem minimizar. Para a imagem ficar nítida, o miniplayer do Spotify abre sozinho e fica fora da vista. Sem isso, entra uma prévia de uns 30 segundos, da Apple Music, quando houver. Com o fundo Parado, nenhum clipe toca."),
         i(Switch("clipe"), "Show videos", "Mostrar clipes"),
+        i3(Choice("video_source", l(&[("Full video first", "Clipe inteiro primeiro", "spotify"), ("Best quality / fast preview", "Melhor qualidade / prévia rápida", "best")])), "Video priority", "Prioridade de vídeo", "Priorité vidéo"),
         i(Num("clipe_escurecer", 72, 0, 90), "Darken", "Escurecer"),
         i(Num("clipe_cor", 20, 0, 100), "Album color", "Cor da capa"),
         i(Num("clipe_fumaca", 80, 0, 100), "Edge smoke", "Fumaça nas bordas"),
@@ -144,14 +148,16 @@ fn items() -> Vec<Item> {
         i(Choice("relogio", l(&[("Bottom right", "Inferior direito", "inferiordireito"), ("Bottom left", "Inferior esquerdo", "inferioresquerdo"), ("Top right", "Superior direito", "superiordireito"), ("Top left", "Superior esquerdo", "superioresquerdo"), ("Hidden", "Oculto", "oculto")])), "Corner", "Canto"),
         i(Num("relogio_tamanho", 100, 50, 200), "Size", "Tamanho"),
         i(Head, "", ""),
+        i3(Choice("cache_max_mb", l(&[("50 MB", "50 MB", "50"), ("100 MB", "100 MB", "100"), ("250 MB", "250 MB", "250"), ("500 MB", "500 MB", "500"), ("1 GB", "1 GB", "1000")])), "Cache limit", "Limite do cache", "Limite du cache"),
         i(Push(Run::ClearCache), "Clear cache", "Limpar cache"),
+        i3(Push(Run::Diag), "Run diagnostics", "Executar diagnóstico", "Lancer le diagnostic"),
         i(Push(Run::Restore), "Restore defaults", "Restaurar o padrão"),
         i(Note, "Keeps your background, your picture and whether videos show.", "Mantém o papel de parede, a sua imagem e a escolha de mostrar clipes."),
     ]
 }
 
 /// Valor quando o settings.ini nao diz nada.
-fn normal(key: &str) -> &'static str { match key { "fundo" => "desligado", "fundo_tipo" => "paisagem", "fundo_ajuste" => "preencher", "fundo_efeito" => "rodizio", "backdrop_monitor" => "primary", "theme_preset" => "default", "card_lyrics_lines" => "1", _ => "inferiordireito" } }
+fn normal(key: &str) -> &'static str { match key { "fundo" => "desligado", "fundo_tipo" => "paisagem", "fundo_ajuste" => "preencher", "fundo_efeito" => "rodizio", "backdrop_monitor" => "primary", "theme_preset" => "default", "card_lyrics_lines" => "1", "bar_placement" => "auto", "video_source" => "spotify", "cache_max_mb" => "250", _ => "inferiordireito" } }
 
 unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if msg == WM_DESTROY { if let Some(w) = WIN.take() { w.flush_all() } return LRESULT(0) }
@@ -189,6 +195,9 @@ impl Win {
         } else if key == "theme_preset" {
             apply_preset(v);
             settings::set("theme_preset", Some(v));
+        } else if key == "cache_max_mb" {
+            settings::set("cache_max_mb", Some(v));
+            crate::cache::prune();
         } else {
             self.later(key, Some(v.into()))
         }
@@ -216,6 +225,11 @@ impl Win {
             Kind::Push(Run::Places) => self.clear(&["fundo_lugar", "nome_x", "nome_y"]),
             Kind::Push(Run::ClearCache) => crate::cache::clear(),
             Kind::Push(Run::SavePreset) => { save_custom_preset(); settings::set("theme_preset", Some("custom")); }
+            Kind::Push(Run::DeletePreset) => { delete_custom_preset(); if self.text("theme_preset") == "custom" { settings::set("theme_preset", Some("default")); } }
+            Kind::Push(Run::Diag) => {
+                let (path, _) = crate::write_diag();
+                unsafe { let _ = ShellExecuteW(None, w!("open"), &HSTRING::from(path.to_string_lossy().as_ref()), None, None, SW_SHOWNORMAL); }
+            }
             Kind::Push(Run::Restore) => self.clear(&KEYS),
             Kind::Push(Run::Pick) => app::pick(),
             _ => {}

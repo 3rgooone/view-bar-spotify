@@ -20,13 +20,13 @@ pub fn t<'a>(en: &'a str, pt: &'a str) -> &'a str {
     tf(en, pt, en)
 }
 
-fn print_diag() {
+pub fn write_diag() -> (std::path::PathBuf, String) {
     let (_, files) = cache::stats();
     let max_mb = cache::max_bytes() / (1024 * 1024);
     let monitors = backdrop::monitors_summary();
     let desktop_found = backdrop::desktop().is_some();
     let report = format!(
-        "View Bar Spotify v{}\nWinRust desktop: {}\nMonitors:\n{}\nCache: {} ({} files, quota {} MB)\nSettings:\n  fundo={}\n  fundo_tipo={}\n  backdrop_monitor={}\n  lyrics={}\n  art_motion={}\n  music_tunnel={}\n  other_player_extras={}\n  card_lyrics_lines={}\n",
+        "View Bar Spotify v{}\nWinRust desktop: {}\nMonitors:\n{}\nCache: {} ({} files, quota {} MB)\nSettings:\n  fundo={}\n  fundo_tipo={}\n  backdrop_monitor={}\n  bar_placement={}\n  video_source={}\n  lyrics={}\n  art_motion={}\n  music_tunnel={}\n  tunnel_center={}\n  other_player_extras={}\n  card_lyrics_lines={}\n",
         env!("CARGO_PKG_VERSION"),
         desktop_found,
         monitors,
@@ -36,14 +36,22 @@ fn print_diag() {
         settings::text("fundo").unwrap_or_else(|| "desligado".into()),
         settings::text("fundo_tipo").unwrap_or_else(|| "paisagem".into()),
         settings::text("backdrop_monitor").unwrap_or_else(|| "primary".into()),
+        settings::text("bar_placement").unwrap_or_else(|| "auto".into()),
+        settings::text("video_source").unwrap_or_else(|| "spotify".into()),
         settings::text("lyrics").unwrap_or_else(|| "nao".into()),
         settings::text("art_motion").unwrap_or_else(|| "nao".into()),
         settings::text("music_tunnel").unwrap_or_else(|| "nao".into()),
+        settings::text("tunnel_center").unwrap_or_else(|| "sim".into()),
         settings::text("other_player_extras").unwrap_or_else(|| "nao".into()),
         settings::text("card_lyrics_lines").unwrap_or_else(|| "1".into()),
     );
     let path = settings::dir().join("diag.txt");
     let _ = std::fs::write(&path, &report);
+    (path, report)
+}
+
+fn print_diag() {
+    let (_, report) = write_diag();
     println!("{report}");
 }
 

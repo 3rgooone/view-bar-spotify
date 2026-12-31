@@ -1838,13 +1838,15 @@ impl Scene {
                     let py = (self.h - th) / 2.0 + dy * 14.0 * (1.0 - d);
                     img(tex, &self.rect(px, py, tw, th, [1.0, 1.0]), alpha);
                 }
-                // Show the focal center cover behind the lyrics & 3D scene during the Music Tunnel.
+                // Optional focal center cover behind the lyrics & 3D scene during the Music Tunnel.
                 // Keep sub-pixel coordinates (no `.round()`) so beat pulse and parallax glide smoothly.
-                let cs = self.h * 0.36 + self.pulse * 6.0;
-                let cx = (self.w - cs) / 2.0 + dx * 8.0;
-                let cy = (self.h - cs) / 2.0 + dy * 6.0;
-                gpu.draw(Fx::Flat, None, &self.rect(cx - 4.0, cy - 4.0, cs + 8.0, cs + 8.0, [1.0, 1.0]), &Const { cold: f4(c.edge), ..k(0.28 * ta) }, true);
-                img(tex, &self.rect(cx, cy, cs, cs, [1.0, 1.0]), (if singing { 0.80 } else { 0.96 }) * ta);
+                if crate::settings::text("tunnel_center").as_deref() != Some("nao") {
+                    let cs = self.h * 0.36 + self.pulse * 6.0;
+                    let cx = (self.w - cs) / 2.0 + dx * 8.0;
+                    let cy = (self.h - cs) / 2.0 + dy * 6.0;
+                    gpu.draw(Fx::Flat, None, &self.rect(cx - 4.0, cy - 4.0, cs + 8.0, cs + 8.0, [1.0, 1.0]), &Const { cold: f4(c.edge), ..k(0.28 * ta) }, true);
+                    img(tex, &self.rect(cx, cy, cs, cs, [1.0, 1.0]), (if singing { 0.80 } else { 0.96 }) * ta);
+                }
             }
         }
         if let Cover::Clip(t, a) = &cover {

@@ -566,9 +566,10 @@ impl Back {
             }
         }
         if self.mirror.on() { self.mirror.close(&self.gpu, target) }
-        let late = self.since.elapsed() > Duration::from_secs(6);
-        let url = if want && late { self.videos.get(&m) } else { None };
-        if !want || late || url.is_some() || !m.playing { self.clip.show(&self.gpu, url) }
+        let fast_preview = settings::text("video_source").as_deref() == Some("best");
+        let ready = fast_preview || self.since.elapsed() > Duration::from_secs(6);
+        let url = if want && ready { self.videos.get(&m) } else { None };
+        if !want || ready || url.is_some() || !m.playing { self.clip.show(&self.gpu, url) }
     }
 
     // ---------- quadros ----------
