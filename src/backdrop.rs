@@ -549,19 +549,22 @@ impl Back {
         refresh(self.desktop);
     }
 
-    /// O clipe inteiro, se o Spotify estiver mostrando o video; senao a previa, se houver. Pausa junto com a musica e quando ninguem ve.
+    /// Full Spotify desktop video first when available; falls back to online preview
+    /// for Spotify (desktop or web) and other supported music players.
     fn show_clip(&mut self) {
         let m = media::snap();
-        let want = self.design.clip && self.motion != Motion::Still && m.id.is_some() && m.spotify();
-        self.mirror.set(want, want && !self.covered && (m.playing || self.mirror.on()));
+        let extras = m.spotify() || m.is_music_app() || settings::text("other_player_extras").as_deref() == Some("sim");
+        let want_mirror = self.design.clip && self.motion != Motion::Still && m.id.is_some() && m.spotify();
+        let want_preview = self.design.clip && self.motion != Motion::Still && m.id.is_some() && extras;
+        self.mirror.set(want_mirror, want_mirror && !self.covered && (m.playing || self.mirror.on()));
         if self.covered { return }
         if m.track != self.track || m.title != self.title {
             (self.track, self.since, self.title) = (m.track, Instant::now(), m.title.clone());
             self.clip.show(&self.gpu, None);
         }
-        // Prefer Spotify's full video first; fall back to the Apple preview after 6 seconds.
+        // Prefer Spotify's full video first when using the desktop app.
         let target = if self.overlay_wall.is_some() { &self.overlay_target } else { &self.target };
-        if want && self.mirror.found().is_some() {
+        if want_mirror && self.mirror.found().is_some() {
             if self.mirror.on() {
                 if self.mirror.follow() { return }
             } else {
@@ -571,9 +574,9 @@ impl Back {
         }
         if self.mirror.on() { self.mirror.close(&self.gpu, target) }
         let fast_preview = settings::text("video_source").as_deref() == Some("best");
-        let ready = fast_preview || self.since.elapsed() > Duration::from_secs(6);
-        let url = if want && ready { self.videos.get(&m) } else { None };
-        if !want || ready || url.is_some() || !m.playing { self.clip.show(&self.gpu, url) }
+        let ready = fast_preview || !m.spotify() || self.since.elapsed() > Duration::from_secs(6);
+        let url = if want_preview && ready { self.videos.get(&m) } else { None };
+        if !want_preview || ready || url.is_some() || !m.playing { self.clip.show(&self.gpu, url) }
     }
 
     // ---------- quadros ----------

@@ -40,6 +40,9 @@ impl Snap {
     }
 
     pub fn spotify(&self) -> bool { self.id.as_deref().is_none_or(is_spotify) }
+    /// True for dedicated desktop/PWA music players (Apple Music, iTunes, Deezer, TIDAL, SoundCloud, etc.)
+    /// so lyrics/motion/tunnel/preview work seamlessly without matching generic video tabs.
+    pub fn is_music_app(&self) -> bool { self.id.as_deref().is_some_and(is_dedicated_music) }
 
     /// 0 a 1: quanto da musica ja tocou agora; 0 quando nao ha duracao (ao vivo).
     pub fn part(&self) -> f64 {
@@ -72,7 +75,30 @@ pub fn send(d: Do) { if let Some(s) = SEND.get() { let _ = s.send(Msg::Do(d)); }
 /// Os testes nunca mexem nos players de verdade.
 pub fn testing() -> bool { std::env::var_os("VIEWBAR_TESTE").is_some() }
 fn is_spotify(id: &str) -> bool { id.to_lowercase().contains("spotify") }
+fn is_dedicated_music(id: &str) -> bool {
+    let low = id.to_lowercase();
+    [
+        "spotify", "applemusic", "appleinc.applemusic", "itunes", "deezer",
+        "tidal", "soundcloud", "qobuz", "amazonmusic", "youtubemusic", "ytmusic",
+    ].iter().any(|k| low.contains(k))
+}
 fn ours(id: &str) -> bool { if testing() { id == "SpotifyTest.exe" || id == "OtherTest.exe" } else { settings::others() || is_spotify(id) } }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn detects_dedicated_music_apps_only() {
+        assert!(is_dedicated_music("Spotify.exe"));
+        assert!(is_dedicated_music("AppleInc.AppleMusicWin_nzyj5cx40ttqa!App"));
+        assert!(is_dedicated_music("Deezer.exe"));
+        assert!(is_dedicated_music("TIDAL.exe"));
+        assert!(is_dedicated_music("SoundCloud.exe"));
+        assert!(is_dedicated_music("iTunes.exe"));
+        assert!(!is_dedicated_music("chrome.exe"));
+        assert!(!is_dedicated_music("firefox.exe"));
+    }
+}
 
 fn now() -> i64 { let f = unsafe { GetSystemTimeAsFileTime() }; ((f.dwHighDateTime as i64) << 32) | f.dwLowDateTime as i64 }
 

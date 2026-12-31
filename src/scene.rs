@@ -845,7 +845,11 @@ impl Scene {
     fn o(&self) -> &Design { self.o.as_ref().expect("design") }
     pub fn has_fx(&self) -> bool { self.o.as_ref().is_some_and(|o| o.fx != TitleFx::Off) }
     fn music(&self) -> bool { self.m.id.is_some() && !self.m.title.is_empty() }
-    fn extras_allowed(&self) -> bool { self.m.spotify() || crate::settings::text("other_player_extras").as_deref() == Some("sim") }
+    fn extras_allowed(&self) -> bool {
+        self.m.spotify()
+            || self.m.is_music_app()
+            || crate::settings::text("other_player_extras").as_deref() == Some("sim")
+    }
     pub fn has_panel(&self) -> bool { self.music() && self.o().panel }
     /// Onde o painel recebe o mouse, em pixels: esquerda, topo, direita, embaixo.
     pub fn area(&self) -> (f64, f64, f64, f64) {
@@ -1561,8 +1565,8 @@ impl Scene {
         }
         let still = self.dirty.any || self.dirty.colors || self.dirty.text || self.dirty.seek || self.dirty.bar || self.dirty.clock;
         let now: Vec<f32> = [self.x, self.y, if self.live > 0.0 { self.t } else { 0.0 }, self.live, self.spin, self.fade, self.veil, self.pulse, self.amp, self.age.min(0.95), covers].map(|v| v as f32).to_vec();
-        let loading_lyrics = self.lyrics && self.m.spotify() && self.fetch.is_some() && self.lines.is_empty() && self.music();
-        let singing = self.lyrics && self.m.spotify() && !self.lines.is_empty() && self.music();
+        let loading_lyrics = self.lyrics && self.extras_allowed() && self.fetch.is_some() && self.lines.is_empty() && self.music();
+        let singing = self.lyrics && self.extras_allowed() && !self.lines.is_empty() && self.music();
         if loading_lyrics {
             if self.verse.is_none() { self.verse = Some(gpu.sprite(1200.0, 900.0, self.k, false)?) }
             let pulse = 0.06 + 0.05 * (self.t * 3.2).sin().abs();

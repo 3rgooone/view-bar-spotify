@@ -138,8 +138,8 @@ fn items() -> Vec<Item> {
         i3(1, SwitchOff("music_tunnel"), "Music tunnel", "Túnel musical", "Tunnel musical"),
         i3(1, Switch("tunnel_center"), "Tunnel center cover", "Capa central no túnel", "Pochette au centre"),
         i3(1, Head, "Compatibility", "Compatibilidade", "Compatibilité"),
-        i3(1, SwitchOff("other_player_extras"), "Extras for other players", "Extras em outros players", "Extras autres lecteurs"),
-        i3(1, Note, "Optional features stay off by default and contact online services only when enabled.", "Os extras ficam desligados por padrão e só usam internet quando ativados.", "Les extras restent désactivés par défaut et ne contactent internet qu'une fois activés."),
+        i3(1, SwitchOff("other_player_extras"), "Extras for browsers & other players", "Extras em navegadores e outros", "Extras navigateurs & autres"),
+        i3(1, Note, "Enable to use lyrics, motion artwork, tunnel and previews on Spotify Web, Deezer, SoundCloud, Apple Music, etc.", "Ative para usar letras, capa animada, túnel e prévias no Spotify Web, Deezer, SoundCloud, Apple Music, etc.", "Activez pour les paroles, pochettes animées, tunnel et clips sur Spotify Web, Deezer, SoundCloud, Apple Music, etc."),
 
         // Tab 2: Scene
         i(2, Head, "Background", "Papel de parede"),

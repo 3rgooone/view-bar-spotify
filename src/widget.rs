@@ -627,7 +627,7 @@ impl Card {
             y += self.texts[1].as_ref().map_or(0.0, |t| t.height()) + 2.0;
             g.write(&self.texts[2], 126.0, y, th.dim, 1.0, false);
             y += self.texts[2].as_ref().map_or(0.0, |t| t.height()) + 5.0;
-            let allow_extras = m.spotify() || settings::text("other_player_extras").as_deref() == Some("sim");
+            let allow_extras = m.spotify() || m.is_music_app() || settings::text("other_player_extras").as_deref() == Some("sim");
             if allow_extras && settings::text("lyrics").as_deref() == Some("sim") && !self.lines.is_empty() && y <= 96.0 {
                 let pos = (m.end as f64 * m.part()) as i64;
                 let idx = self.lines.partition_point(|l| l.0 <= pos).saturating_sub(1);
