@@ -178,11 +178,23 @@ impl Widget {
 
     // ---------- lugar na barra ----------
 
+    fn target_pos(&self, bar: &bars::Bar) -> (i32, i32) {
+        let s = bar.scale;
+        let raw_x = self.group.unwrap_or(bar.tray) - self.offset.unwrap_or((6.0 * s) as i32) - self.w;
+        resolve_bar_pos(bar.rect, bar.monitor, bar.top, self.w, self.h, (self.wide * s) as i32, (8.0 * s) as i32, self.offset.is_some(), raw_x)
+    }
+
     /// Mede o espaco livre ate os icones. Vale depois de duas leituras iguais, para um aviso passageiro nao contar.
     fn scan(&mut self, app: &App, now: bool) {
         if self.dragging || app.menu_open() { return }
         let Some(bar) = bars::get(self.index).filter(|b| b.usable && b.home) else { return }; // no caminho nao ha o que medir
         let s = bar.scale;
+        if bar.is_floating() {
+            // The widget sits above/below a floating dock, never competing with its icons.
+            self.room = ((bar.monitor.right - bar.monitor.left) as f64 / s - 20.0).max(WIDE);
+            self.steady = true;
+            return;
+        }
         let right = self.x + self.w;
         let left = right - (self.pill.now().max(self.small) * s) as i32 - 1;
         let (vis, off) = (self.visible, self.offset);
@@ -208,15 +220,16 @@ impl Widget {
         }
     }
 
-    /// Entre dois passos: a barra desce da tela para um programa em tela cheia e volta, e o widget vai junto, some
-    /// com ela e volta com ela. true enquanto ela anda.
+    /// Between ticks: follow the bar as it slides for fullscreen apps while keeping
+    /// the exact same floating/docked position rules as `place()`.
     pub fn ride(&mut self, app: &mut App) -> bool {
         if !self.shown || self.dragging { return false }
         let Some(bar) = bars::get(self.index) else { return false };
         if (bar.usable && self.allowed() && !app.hidden) != self.visible { self.place(app); return true }
         if !self.visible { return false }
-        if bar.rect.top != self.y {
-            self.y = bar.rect.top;
+        let (tx, ty) = self.target_pos(&bar);
+        if tx != self.x || ty != self.y {
+            (self.x, self.y) = (tx, ty);
             bars::move_to(self.hwnd, self.x, self.y);
         }
         !bar.home
@@ -232,12 +245,16 @@ impl Widget {
             if !self.shown { self.surface = None; self.cover = None } // escondido, nao guarda imagem
             return;
         }
+        let mut moved = false;
         if let Some(bar) = bar {
             // a janela tem exatamente a altura da barra: nada consegue aparecer fora dela
             let s = bar.scale;
             if s != self.scale { self.cover = None; self.fit.clear() }
             (self.scale, self.top) = (s, bar.top);
             (self.w, self.h) = ((WIDE * s) as i32, bar.rect.bottom - bar.rect.top);
+            if bar.is_floating() {
+                self.room = ((bar.monitor.right - bar.monitor.left) as f64 / s - 20.0).max(WIDE);
+            }
             let small = (self.h as f64 / s - 6.0).clamp(18.0, 56.0); // 3 px livres em cima e embaixo, como os botoes da barra
             if small != self.small {
                 self.small = small;
@@ -246,8 +263,8 @@ impl Widget {
                 self.pill = Anim::at(if self.expanded { self.wide } else { small });
             }
             if !self.dragging {
-                let raw_x = self.group.unwrap_or(bar.tray) - self.offset.unwrap_or((6.0 * s) as i32) - self.w;
-                let (x, y) = resolve_bar_pos(bar.rect, bar.monitor, bar.top, self.w, self.h, (self.wide * s) as i32, (8.0 * s) as i32, self.offset.is_some(), raw_x);
+                let (x, y) = self.target_pos(&bar);
+                moved = (x, y) != (self.x, self.y);
                 (self.x, self.y) = (x, y);
             }
         }
@@ -256,6 +273,8 @@ impl Widget {
             self.visible = true;
             self.draw(app);
             unsafe { let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE); }
+        } else if moved {
+            bars::move_to(self.hwnd, self.x, self.y);
         }
         if let Some(bar) = bar { bars::keep_above(self.hwnd, bar.hwnd) }
     }
@@ -498,6 +517,11 @@ fn resolve_bar_pos_handles_all_layouts() {
     // Full-width taskbar: stays INSIDE the bar.
     let (_, y_full) = resolve_bar_pos(full_bottom, mon, false, 220, 48, 120, 8, true, 2000);
     assert_eq!(y_full, 1032);
+    // Sliding bottom dock (e.g. fullscreen autohide): widget rides smoothly ABOVE it.
+    let dock_sliding = RECT { left: 1018, top: 1052, right: 1542, bottom: 1100 };
+    let (_, y_slide) = resolve_bar_pos(dock_sliding, mon, false, 220, 48, 120, 8, false, 1200);
+    assert_eq!(y_slide, 1052 - 48 - 8);
+    assert!(y_slide + 48 <= dock_sliding.top, "widget must never enter a sliding floating dock");
 }
 
 /// Os textos cortados deslizam ate o fim e voltam, a 30 px por segundo.

@@ -7,6 +7,15 @@ use windows::{Win32::{Foundation::*, Graphics::Gdi::*, System::Threading::*, UI:
 #[derive(Clone, Copy)]
 pub struct Bar { pub index: usize, pub hwnd: HWND, pub rect: RECT, pub monitor: RECT, pub tray: i32, pub scale: f64, pub top: bool, pub usable: bool, pub home: bool }
 
+impl Bar {
+    /// True when the bar is a narrow floating dock rather than a full-width taskbar.
+    pub fn is_floating(&self) -> bool {
+        let bar_w = self.rect.right - self.rect.left;
+        let mon_w = self.monitor.right - self.monitor.left;
+        mon_w > 0 && bar_w < mon_w * 4 / 5
+    }
+}
+
 fn find(class: PCWSTR) -> Option<HWND> { unsafe { FindWindowW(class, None).ok() } }
 fn rect(h: HWND) -> Option<RECT> { let mut r = RECT::default(); unsafe { GetWindowRect(h, &mut r).ok()? }; Some(r) }
 
