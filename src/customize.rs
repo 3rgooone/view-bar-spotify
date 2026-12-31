@@ -85,20 +85,22 @@ pub fn open() {
             return;
         }
         let Ok(inst) = GetModuleHandleW(None) else { return };
-        RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc), hInstance: inst.into(), lpszClassName: CLASS, hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(), ..Default::default() });
+        RegisterClassW(&WNDCLASSW { style: CS_DROPSHADOW, lpfnWndProc: Some(proc), hInstance: inst.into(), lpszClassName: CLASS, hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(), ..Default::default() });
         let mut room = RECT::default();
         let _ = SystemParametersInfoW(SPI_GETWORKAREA, 0, Some(&mut room as *mut _ as _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
         let title = HSTRING::from(t("View Bar Spotify · Settings", "View Bar Spotify · Personalizar"));
-        let Ok(h) = CreateWindowExW(WINDOW_EX_STYLE(0), CLASS, &title, WS_OVERLAPPEDWINDOW, room.left, room.top, 100, 100, None, None, Some(inst.into()), None) else { return };
+        let Ok(h) = CreateWindowExW(WS_EX_TOOLWINDOW, CLASS, &title, WS_POPUP | WS_CLIPCHILDREN, room.left, room.top, 100, 100, None, None, Some(inst.into()), None) else { return };
         let (Ok(g), scale) = (Gfx::new(), GetDpiForWindow(h) as f64 / 96.0) else { let _ = DestroyWindow(h); return };
         let dark = dword(w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"), w!("AppsUseLightTheme")) == Some(0);
         let _ = DwmSetWindowAttribute(h, DWMWA_USE_IMMERSIVE_DARK_MODE, &(dark as i32) as *const _ as _, 4);
+        let round_pref = 2i32; // DWMWCP_ROUND
+        let _ = DwmSetWindowAttribute(h, DWMWA_WINDOW_CORNER_PREFERENCE, &round_pref as *const _ as _, 4);
         let a = dword(w!("Software\\Microsoft\\Windows\\DWM"), w!("AccentColor")).unwrap_or(0xFFD47800);
         let accent = crate::cover::readable(Rgb(a as u8, (a >> 8) as u8, (a >> 16) as u8), if dark { Rgb(24, 24, 28) } else { WHITE });
         let Ok(arrow) = g.path("M0,0 L4,4 L8,0") else { let _ = DestroyWindow(h); return };
         let font = g.font(&["Segoe UI Variable Text".into(), "Segoe UI".into()]);
         WIN.set(Some(Win { hwnd: h, g, font, dark, accent, scale, w: 0.0, h: 0.0, tab: 0, scroll: 0.0, total: 0.0, arrow, items: items(), focus: None, keys: false, drop: None, drag: None, bar: None, over: (-1.0, -1.0), wait: vec![] }));
-        let (w, high) = ((560.0 * scale) as i32, ((640.0 * scale) as i32).min(room.bottom - room.top - 48));
+        let (w, high) = ((540.0 * scale) as i32, ((600.0 * scale) as i32).min(room.bottom - room.top - 48));
         let x = room.left + ((room.right - room.left) - w) / 2;
         let y = room.top + ((room.bottom - room.top) - high) / 2;
         let _ = SetWindowPos(h, None, x, y, w, high, SWP_NOZORDER);
@@ -274,6 +276,15 @@ impl Win {
         let total = self.w - 2.0 * EDGE;
         let tw = (total - gap * (TAB_COUNT as f64 - 1.0)) / TAB_COUNT as f64;
         (EDGE + idx as f64 * (tw + gap), TAB_Y, tw, TAB_H)
+    }
+
+    fn close_rect(&self) -> (f64, f64, f64, f64) {
+        (self.w - EDGE - 28.0, 14.0, 28.0, 28.0)
+    }
+
+    fn hit_close(&self, p: (f64, f64)) -> bool {
+        let (x, y, w, h) = self.close_rect();
+        p.0 >= x && p.0 < x + w && p.1 >= y && p.1 < y + h
     }
 
     fn hit_tab(&self, p: (f64, f64)) -> Option<usize> {
@@ -496,11 +507,26 @@ impl Win {
                 }
             }
 
+            let (cx, cy, cw, ch_b) = self.close_rect();
+            let over_close = self.hit_close(self.over);
+            if over_close {
+                g.rect(rc(cx, cy, cw, ch_b), 6.0, Rgb(232, 17, 35), 0.9);
+            } else {
+                g.rect(rc(cx, cy, cw, ch_b), 6.0, pill_off, 0.45);
+            }
+            let x_lbl = g.text("×", &self.font, 17.0, false, None, cw, 1.0);
+            if let Some(l) = &x_lbl {
+                g.write(&x_lbl, cx + (cw - l.width) / 2.0, cy + (ch_b - l.height()) / 2.0 - 1.0, if over_close { WHITE } else { ink }, if over_close { 1.0 } else { 0.8 }, true);
+            }
+
             if self.total > ch {
                 let (sy, sh) = self.thumb();
                 let wide = if self.over.0 > self.w - 14.0 || self.bar.is_some() { 5.0 } else { 3.0 };
                 g.rect(rc(self.w - 4.0 - wide, HEADER_H + sy, wide, sh), wide / 2.0, ink, 0.35);
             }
+
+            // Crisp outer hairline border for the borderless floating panel.
+            g.border(rc(0.5, 0.5, self.w - 1.0, self.h - 1.0), 8.0, ink, if dark { 0.14 } else { 0.12 });
 
             if let Some((i, n)) = self.drop && let Kind::Choice(key, list) = &self.items[i].kind {
                 let (x, y, w, h) = self.list_rect(i, list.len());
@@ -568,6 +594,9 @@ impl Win {
                 self.keys = false;
                 if let Some((i, _)) = self.drop.take() {
                     if let Some(n) = self.row_of(i, p) { self.choose(i, n) }
+                } else if self.hit_close(p) {
+                    unsafe { let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)); }
+                    return Some(LRESULT(0));
                 } else if let Some(ti) = self.hit_tab(p) {
                     if ti != self.tab {
                         self.tab = ti;
@@ -576,6 +605,13 @@ impl Win {
                         self.drop = None;
                         self.layout();
                     }
+                } else if p.1 < TAB_Y {
+                    // Drag the borderless Settings panel smoothly from its header.
+                    unsafe {
+                        let _ = ReleaseCapture();
+                        SendMessageW(self.hwnd, WM_NCLBUTTONDOWN, Some(WPARAM(HTCAPTION as usize)), Some(LPARAM(0)));
+                    }
+                    return Some(LRESULT(0));
                 } else if p.0 > self.w - 14.0 && p.1 >= HEADER_H && self.total > self.content_h() {
                     let (y, h) = self.thumb();
                     let rel = p.1 - HEADER_H;
@@ -648,6 +684,7 @@ impl Win {
                 (self.focus, self.keys) = (Some(next), true);
                 self.show(next);
             }
+            VK_ESCAPE => unsafe { let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)); },
             VK_PRIOR | VK_NEXT => { self.scroll += if k == VK_NEXT { self.content_h() * 0.8 } else { -self.content_h() * 0.8 }; self.layout() }
             _ => if let Some(i) = self.focus {
                 match (&self.items[i].kind, k) {
