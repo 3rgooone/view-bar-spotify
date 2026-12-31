@@ -332,23 +332,34 @@ mod tests {
 }
 
 fn art_rank(title: &str, artist: &str, album: &str, song: &str, by: &str, record: &str) -> Option<u8> {
-    if plain(title) != plain(song) || plain(artist) != plain(by) || plain(by).is_empty() { return None }
-    let exact = !album.is_empty() && plain(album) == plain(record);
-    if !album.is_empty() && !exact && plain(&short(album)) != plain(&short(record)) { return None }
-    Some(if exact { 2 } else { 1 })
+    let (pt, ps) = (plain(title), plain(song));
+    let (st, ss) = (plain(&short(title)), plain(&short(song)));
+    let exact_title = pt == ps;
+    let same_title = exact_title || (!st.is_empty() && st == ss);
+    if !same_title || plain(by).is_empty() { return None }
+    let (pa, pb) = (plain(artist), plain(by));
+    let (fa, fb) = (plain(crate::scene::primary_artist(artist)), plain(crate::scene::primary_artist(by)));
+    let exact_artist = pa == pb;
+    let same_artist = exact_artist || (!fa.is_empty() && fa == fb && ((pa == fa) != (pb == fb)));
+    if !same_artist { return None }
+    let exact_album = !album.is_empty() && plain(album) == plain(record);
+    if !album.is_empty() && !exact_album && plain(&short(album)) != plain(&short(record)) { return None }
+    Some(if exact_album { 3 } else if exact_title && exact_artist { 2 } else { 1 })
 }
 
 #[test]
 fn artwork_match() {
-    assert_eq!(art_rank("A","B","C","a","b","C"),Some(2));
+    assert_eq!(art_rank("A","B","C","a","b","C"),Some(3));
     assert_eq!(art_rank("A","B","C","A","B","Other"),None);
     assert_eq!(art_rank("A","B","C","A (Live)","B","C"),None);
+    assert!(art_rank("One Dance","Drake, Wizkid, Kyla","","One Dance (feat. Wizkid & Kyla)","Drake","Views").is_some());
+    assert!(art_rank("One Dance","Drake, Wizkid, Kyla","","One Dance (Karaoke Version)","Karaoke","Views").is_none());
 }
 
 pub fn artwork(title: &str, artist: &str, album: &str, native: bool, motion: std::sync::mpsc::Sender<MotionEvent>) -> Result<crate::cover::Pic> {
     use windows::{Data::Json::JsonArray,Storage::Streams::DataReader};
     let client = HttpClient::new()?;
-    let term = Uri::EscapeComponent(&HSTRING::from(format!("{title} {artist}")))?.to_string_lossy();
+    let term = Uri::EscapeComponent(&HSTRING::from(format!("{title} {}", crate::scene::primary_artist(artist))))?.to_string_lossy();
     for apple in [true,false] {
         if !apple && native { break }
         let query = if apple { format!("https://itunes.apple.com/search?entity=song&limit=20&term={term}") }
@@ -357,7 +368,7 @@ pub fn artwork(title: &str, artist: &str, album: &str, native: bool, motion: std
         let Ok(json) = JsonObject::Parse(&body) else { continue };
         let Ok(items): Result<JsonArray> = json.GetNamedArray(if apple { h!("results") } else { h!("data") }) else { continue };
         let mut choices = vec![];
-        let mut album_id = None;
+        let mut album_candidates: Vec<(bool, u8, u64)> = vec![];
         for i in 0..items.Size()?.min(20) {
             let Ok(item) = items.GetObjectAt(i) else { continue };
             let field = |obj: &JsonObject, key: &HSTRING| obj.GetNamedString(key).map(|v| v.to_string_lossy()).unwrap_or_default();
@@ -368,17 +379,29 @@ pub fn artwork(title: &str, artist: &str, album: &str, native: bool, motion: std
                 (field(&item,h!("title")),field(&a,h!("name")),field(&b,h!("title")),field(&b,h!("cover_xl")))
             };
             let Some(rank) = art_rank(title,artist,album,&song,&by,&record) else { continue };
-            if apple && (album.is_empty() || rank == 2) && album_id.is_none() {
-                album_id = item.GetNamedNumber(h!("collectionId")).ok().map(|n| n as u64);
+            if apple && let Ok(n) = item.GetNamedNumber(h!("collectionId")) {
+                let id = n as u64;
+                if id != 0 && !album_candidates.iter().any(|c| c.2 == id) {
+                    let is_album = !record.to_lowercase().ends_with(" - single");
+                    album_candidates.push((is_album, rank, id));
+                }
             }
             let host = url.strip_prefix("https://").and_then(|u| u.split('/').next()).unwrap_or("");
             if host.ends_with(if apple { ".mzstatic.com" } else { ".dzcdn.net" }) { choices.push((rank,url)) }
         }
-        if let Some(id) = album_id {
+        if !album_candidates.is_empty() {
+            // Prefer full album releases over singles when SMTC omits the album title (e.g. web browsers).
+            album_candidates.sort_by_key(|c| std::cmp::Reverse((c.0, c.1)));
+            let ids: Vec<u64> = album_candidates.into_iter().take(3).map(|c| c.2).collect();
             let tx = motion.clone();
             let _ = std::thread::Builder::new().spawn(move || {
                 unsafe { let _ = CoInitializeEx(None, COINIT_MULTITHREADED); }
-                if let Ok(url) = public_motion(id) && !url.is_empty() { let _ = tx.send(MotionEvent::Url(url)); }
+                for id in ids {
+                    if let Ok(url) = public_motion(id) && !url.is_empty() {
+                        let _ = tx.send(MotionEvent::Url(url));
+                        break;
+                    }
+                }
             });
         }
         choices.sort_by_key(|v| std::cmp::Reverse(v.0));
