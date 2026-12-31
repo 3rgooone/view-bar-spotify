@@ -376,11 +376,25 @@ impl Back {
                 unsafe { SetCapture(self.active_mouse()); }
             }
             WM_LBUTTONUP if self.pressed => {
-                let click = !self.dragging && far(here(self), self.down) < 25.0;
+                let end = here(self);
+                let click = !self.dragging && far(end, self.down) < 25.0;
+                let was_hit = self.hit.take();
                 self.drop();
                 unsafe { let _ = ReleaseCapture(); }
-                if click && self.hit.is_none() && self.scene.toggle_at(&self.gpu, self.down) { self.show_clip(); }
-                if click && let Some(d) = self.hit.take() { media::send(d) }
+                if let Some(Do::Seek(start_frac)) = was_hit {
+                    // Scrubbing the progress bar allows drag even > 25 px; lyric seeks keep their exact timestamp.
+                    if self.scene.seek_at(self.down).is_some() {
+                        media::send(Do::Seek(self.scene.seek_x(end.0)));
+                    } else if click {
+                        media::send(Do::Seek(start_frac));
+                    }
+                } else if click {
+                    if let Some(d) = was_hit {
+                        media::send(d);
+                    } else if self.scene.toggle_at(&self.gpu, self.down) {
+                        self.show_clip();
+                    }
+                }
             }
             WM_CAPTURECHANGED => self.drop(), // perdeu o mouse no meio (Alt+Tab, tela de senha): solta o painel
             WM_RBUTTONUP => unsafe { if let Ok(e) = OpenEventW(EVENT_MODIFY_STATE, false, &HSTRING::from(ask_name(self.pid))) { let _ = SetEvent(e); let _ = CloseHandle(e); } },
@@ -413,6 +427,7 @@ impl Back {
 
     fn drop(&mut self) {
         self.pressed = false;
+        self.hit = None;
         if !std::mem::take(&mut self.dragging) { return }
         settings::set("fundo_lugar", Some(&format!("{:.0},{:.0}", self.scene.centre.0, self.scene.centre.1)));
         self.place_mouse();

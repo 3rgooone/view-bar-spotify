@@ -2043,11 +2043,23 @@ impl Scene {
         Some(Do::Seek(ticks as f64/self.m.end as f64))
     }
 
+    /// Horizontal seek fraction (0.0..=1.0) ignoring vertical drift while scrubbing.
+    pub fn seek_x(&self, x: f64) -> f64 {
+        let (a, b) = (self.spot(X, 264.0, 40.0), self.spot(X + 440.0, 264.0, 40.0));
+        ((x - a.0) / (b.0 - a.0).max(1.0)).clamp(0.0, 1.0)
+    }
+
+    /// Fraction (0.0..=1.0) along the seek bar at screen point `(x, y)` if inside the bar hit zone.
+    pub fn seek_at(&self, (x, y): (f64, f64)) -> Option<f64> {
+        if !self.has_panel() { return None }
+        let (a, b) = (self.spot(X - 8.0, 240.0, 40.0), self.spot(X + 448.0, 312.0, 40.0));
+        (x >= a.0 && x <= b.0 && y >= a.1 && y <= b.1).then(|| self.seek_x(x))
+    }
+
     pub fn target(&self, (x, y): (f64, f64)) -> Option<Do> {
         if let Some(action) = self.verse_target((x,y)) { return Some(action) }
         match self.button(x, y) { Hit::Shuffle => return Some(Do::Shuffle), Hit::Prev => return Some(Do::Prev), Hit::Play => return Some(Do::Toggle), Hit::Next => return Some(Do::Next), Hit::Repeat => return Some(Do::Repeat), _ => {} }
-        let (a, b) = (self.spot(X, 247.0, 40.0), self.spot(X + 440.0, 307.0, 40.0));
-        (self.has_panel() && x >= a.0 && x <= b.0 && y >= a.1 && y <= b.1).then(|| Do::Seek((x - a.0) / (b.0 - a.0)))
+        self.seek_at((x, y)).map(Do::Seek)
     }
 
     /// Onde cada controle aparece na tela, para o teste clicar no lugar certo.
